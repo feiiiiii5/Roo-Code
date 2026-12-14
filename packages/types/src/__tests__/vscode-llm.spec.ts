@@ -60,15 +60,65 @@ describe("vscodeLlmModels", () => {
 		expect(vscodeLlmModels["gemini-2.5-pro"].maxInputTokens).toBe(108594)
 	})
 
-	it("includes the 2026-07-14 additions with their measured single-message ceilings", () => {
-		// Measured by single-message binary search on VS Code 1.126.0. claude-sonnet-5 accepts nearly
-		// its full window (925449) unlike older claude rows capped at ~197.9K — which is why values
-		// are measured, not inferred from a sibling row.
-		expect(vscodeLlmModels["claude-sonnet-5"].maxInputTokens).toBe(925449)
-		expect(vscodeLlmModels["claude-sonnet-5"].contextWindow).toBe(925449)
-		expect(vscodeLlmModels["gpt-5.6-luna"].maxInputTokens).toBe(199753)
-		expect(vscodeLlmModels["gpt-5.6-sol"].maxInputTokens).toBe(271785)
+	it("keeps the unrefreshed 2026-07-14 gpt-5.6-terra row", () => {
 		expect(vscodeLlmModels["gpt-5.6-terra"].maxInputTokens).toBe(271785)
+		expect(vscodeLlmModels["gpt-5.6-terra"].contextWindow).toBe(271785)
+	})
+
+	it("refreshes three 2026-12-14 budgets without changing names, capabilities or prices", () => {
+		// Advertised windows now exceed the measured budgets, so the two fields deliberately differ.
+		const expected = {
+			"claude-sonnet-5": { contextWindow: 935793, maxInputTokens: 659034, name: "Claude Sonnet 5" },
+			"gpt-5.6-luna": { contextWindow: 921793, maxInputTokens: 196967, name: "GPT-5.6 Luna" },
+			"gpt-5.6-sol": { contextWindow: 921793, maxInputTokens: 271118, name: "GPT-5.6 Sol" },
+		} as const
+
+		for (const [family, row] of Object.entries(expected)) {
+			const model = vscodeLlmModels[family as keyof typeof expected]
+			expect(model.maxInputTokens, `${family}: maxInputTokens`).toBe(row.maxInputTokens)
+			expect(model.contextWindow, `${family}: contextWindow`).toBe(row.contextWindow)
+			expect(model.name, `${family}: name`).toBe(row.name)
+			expect(model.supportsImages, `${family}: supportsImages`).toBe(true)
+			expect(model.supportsToolCalling, `${family}: supportsToolCalling`).toBe(true)
+			expect(model.supportsPromptCache, `${family}: supportsPromptCache`).toBe(false)
+			expect(model, `${family}: inputPrice`).toHaveProperty("inputPrice", 0)
+			expect(model, `${family}: outputPrice`).toHaveProperty("outputPrice", 0)
+		}
+	})
+
+	it("records the 2026-12-14 additions at their accepted sizes without a margin or unmeasured pricing", () => {
+		const expected = {
+			"gpt-6.3-astra": { contextWindow: 921793, maxInputTokens: 271119, name: "GPT-6.3 Astra" },
+			"gpt-5.6-sol-daybreak-blue": {
+				contextWindow: 921793,
+				maxInputTokens: 271118,
+				name: "GPT-5.6 Sol Daybreak Blue",
+			},
+			"gpt-6-luna-daybreak-blue": {
+				contextWindow: 871793,
+				maxInputTokens: 270560,
+				name: "GPT-6 Luna Daybreak Blue",
+			},
+			"gpt-6-sol-daybreak-blue": {
+				contextWindow: 871793,
+				maxInputTokens: 270559,
+				name: "GPT-6 Sol Daybreak Blue",
+			},
+		} as const
+
+		for (const [family, row] of Object.entries(expected)) {
+			const model = vscodeLlmModels[family as keyof typeof expected]
+			expect(model.maxInputTokens, `${family}: maxInputTokens`).toBe(row.maxInputTokens)
+			expect(model.contextWindow, `${family}: contextWindow`).toBe(row.contextWindow)
+			expect(model.name, `${family}: name`).toBe(row.name)
+			expect(model.supportsImages, `${family}: supportsImages`).toBe(true)
+			expect(model.supportsToolCalling, `${family}: supportsToolCalling`).toBe(true)
+			expect(model.supportsPromptCache, `${family}: supportsPromptCache`).toBe(false)
+			expect(model.family, `${family}: family`).toBe(family)
+			expect(model.version, `${family}: version`).toBe(family)
+			expect(model, `${family}: inputPrice`).not.toHaveProperty("inputPrice")
+			expect(model, `${family}: outputPrice`).not.toHaveProperty("outputPrice")
+		}
 	})
 
 	it("replaces the conservative 197897 placeholders with the 2026-09-10 measured ceilings", () => {
@@ -272,6 +322,8 @@ describe("vscodeLlmModels", () => {
 		expect(vscodeLlmModels).not.toHaveProperty("auto")
 		expect(vscodeLlmModels).not.toHaveProperty("copilot-utility")
 		expect(vscodeLlmModels).not.toHaveProperty("copilot-utility-small")
+		expect(vscodeLlmModels).not.toHaveProperty("copilot-dictation-cleanup-luna")
+		expect(vscodeLlmModels).not.toHaveProperty("copilot-dictation-cleanup-nano")
 	})
 
 	it("defaults to a model id that exists in the table", () => {

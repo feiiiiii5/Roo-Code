@@ -304,8 +304,55 @@ export const vscodeLlmModels = {
 		// Accepted 271119, rejected 274826 (exceeds).
 		maxInputTokens: 271119,
 	},
+	// Through gpt-6-sol-daybreak-blue: measured 2026-12-14, VS Code 1.150.0/copilot; maxInputTokens =
+	// largest accepted size, no margin. Prices and caching are unmeasured.
+	"gpt-6.3-astra": {
+		contextWindow: 921793,
+		supportsImages: true,
+		supportsPromptCache: false,
+		family: "gpt-6.3-astra",
+		version: "gpt-6.3-astra",
+		name: "GPT-6.3 Astra",
+		supportsToolCalling: true,
+		// Accepted 271119, rejected 274827 (exceeds); gpt-6-astra's 5K margin does not apply.
+		maxInputTokens: 271119,
+	},
+	"gpt-5.6-sol-daybreak-blue": {
+		contextWindow: 921793,
+		supportsImages: true,
+		supportsPromptCache: false,
+		family: "gpt-5.6-sol-daybreak-blue",
+		version: "gpt-5.6-sol-daybreak-blue",
+		name: "GPT-5.6 Sol Daybreak Blue",
+		supportsToolCalling: true,
+		// Accepted 271118, rejected 274824 (exceeds).
+		maxInputTokens: 271118,
+	},
+	"gpt-6-luna-daybreak-blue": {
+		contextWindow: 871793,
+		supportsImages: true,
+		supportsPromptCache: false,
+		family: "gpt-6-luna-daybreak-blue",
+		version: "gpt-6-luna-daybreak-blue",
+		name: "GPT-6 Luna Daybreak Blue",
+		supportsToolCalling: true,
+		// Accepted 270560, rejected 274078 (exceeds).
+		maxInputTokens: 270560,
+	},
+	"gpt-6-sol-daybreak-blue": {
+		contextWindow: 871793,
+		supportsImages: true,
+		supportsPromptCache: false,
+		family: "gpt-6-sol-daybreak-blue",
+		version: "gpt-6-sol-daybreak-blue",
+		name: "GPT-6 Sol Daybreak Blue",
+		supportsToolCalling: true,
+		// Accepted 270559, rejected 274078 (exceeds).
+		maxInputTokens: 270559,
+	},
+	// Measured 2026-12-14, VS Code 1.150.0/copilot: accepted 659034, rejected 662805 (exceeds).
 	"claude-sonnet-5": {
-		contextWindow: 925449,
+		contextWindow: 935793,
 		supportsImages: true,
 		supportsPromptCache: false,
 		inputPrice: 0,
@@ -314,7 +361,7 @@ export const vscodeLlmModels = {
 		version: "claude-sonnet-5",
 		name: "Claude Sonnet 5",
 		supportsToolCalling: true,
-		maxInputTokens: 925449,
+		maxInputTokens: 659034,
 	},
 	"claude-sonnet-4.6": {
 		contextWindow: 197896,
@@ -365,8 +412,9 @@ export const vscodeLlmModels = {
 		supportsToolCalling: true,
 		maxInputTokens: 266789,
 	},
+	// Measured 2026-12-14, VS Code 1.150.0/copilot: accepted 196967, rejected 200675 (exceeds).
 	"gpt-5.6-luna": {
-		contextWindow: 199753,
+		contextWindow: 921793,
 		supportsImages: true,
 		supportsPromptCache: false,
 		inputPrice: 0,
@@ -375,10 +423,11 @@ export const vscodeLlmModels = {
 		version: "gpt-5.6-luna",
 		name: "GPT-5.6 Luna",
 		supportsToolCalling: true,
-		maxInputTokens: 199753,
+		maxInputTokens: 196967,
 	},
+	// Measured 2026-12-14, VS Code 1.150.0/copilot: accepted 271118, rejected 274825 (exceeds).
 	"gpt-5.6-sol": {
-		contextWindow: 271785,
+		contextWindow: 921793,
 		supportsImages: true,
 		supportsPromptCache: false,
 		inputPrice: 0,
@@ -387,7 +436,7 @@ export const vscodeLlmModels = {
 		version: "gpt-5.6-sol",
 		name: "GPT-5.6 Sol",
 		supportsToolCalling: true,
-		maxInputTokens: 271785,
+		maxInputTokens: 271118,
 	},
 	"gpt-5.6-terra": {
 		contextWindow: 271785,

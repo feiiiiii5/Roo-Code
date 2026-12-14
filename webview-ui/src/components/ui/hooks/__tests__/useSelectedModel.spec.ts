@@ -828,6 +828,13 @@ describe("useSelectedModel", () => {
 			["gemini-4-carbon", 899900],
 			["gpt-6.2-astra", 271119],
 			["gpt-6.2-sol", 271119],
+			["gpt-6.3-astra", 271119],
+			["gpt-5.6-sol-daybreak-blue", 271118],
+			["gpt-6-luna-daybreak-blue", 270560],
+			["gpt-6-sol-daybreak-blue", 270559],
+			["claude-sonnet-5", 659034],
+			["gpt-5.6-luna", 196967],
+			["gpt-5.6-sol", 271118],
 		])("feeds the gauge %s's static maxInputTokens", (family, expected) => {
 			const apiConfiguration: ProviderSettings = {
 				apiProvider: "vscode-lm",
