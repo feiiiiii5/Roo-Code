@@ -1103,8 +1103,18 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 
 			yield* flushSalvage()
 
-			// Count tokens in the accumulated text after stream completion
-			const totalOutputTokens: number = await this.internalCountTokens(accumulatedText)
+			// The response is already complete. A stalled tokenizer must not hold the stream open.
+			const requestCancellation = this.currentRequestCancellation
+			let timer: ReturnType<typeof setTimeout> | undefined
+			const totalOutputTokens = await Promise.race([
+				this.internalCountTokens(accumulatedText),
+				new Promise<number>((resolve) => {
+					timer = setTimeout(() => {
+						requestCancellation?.cancel()
+						resolve(0)
+					}, 5_000)
+				}),
+			]).finally(() => clearTimeout(timer))
 
 			// Report final usage after stream completion
 			yield {

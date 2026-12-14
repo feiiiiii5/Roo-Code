@@ -4097,6 +4097,43 @@ describe("VsCodeLmHandler length-based token floor", () => {
 		expect(tokens).toBeGreaterThanOrEqual(10_000)
 	})
 
+	it.each([true, false])("finishes with usage when final token counting stalls=%s", async (stalls) => {
+		vi.useFakeTimers()
+		await vi.advanceTimersByTimeAsync(0)
+		handler["client"] = mockLanguageModelChat as unknown as vscode.LanguageModelChat
+		let finishCount: (tokens: number) => void = () => undefined
+		const stalledCount = new Promise<number>((resolve) => {
+			finishCount = resolve
+		})
+		mockLanguageModelChat.countTokens.mockImplementation((text) =>
+			text === "final response" ? (stalls ? stalledCount : Promise.resolve(42)) : Promise.resolve(10),
+		)
+		mockLanguageModelChat.sendRequest.mockResolvedValueOnce({
+			stream: (async function* () {
+				yield new vscode.LanguageModelTextPart("final response")
+			})(),
+		})
+		let finished = false
+		const stream = collectStream(
+			handler.createMessage("system", [{ role: "user", content: "hello" }], { taskId: "test-task" }),
+		).then((chunks) => {
+			finished = true
+			return chunks
+		})
+		try {
+			await vi.advanceTimersByTimeAsync(30_001)
+			expect(mockLanguageModelChat.countTokens).toHaveBeenCalledWith("final response", expect.anything())
+			expect(finished).toBe(true)
+			expect(await stream).toContainEqual(
+				expect.objectContaining({ type: "usage", outputTokens: stalls ? 0 : 42 }),
+			)
+		} finally {
+			finishCount(42)
+			await stream
+			vi.useRealTimers()
+		}
+	})
+
 	it("reports usage input tokens of at least the length estimate when the client undercounts", async () => {
 		mockLanguageModelChat.sendRequest.mockResolvedValueOnce({
 			stream: (async function* () {
