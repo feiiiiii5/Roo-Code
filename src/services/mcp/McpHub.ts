@@ -39,6 +39,7 @@ import { arePathsEqual, getWorkspacePath } from "../../utils/path"
 import { injectVariables } from "../../utils/config"
 import { safeWriteJson } from "../../utils/safeWriteJson"
 import { sanitizeMcpName, toolNamesMatch } from "../../utils/mcp-name"
+import { McpServerManager } from "./McpServerManager"
 
 // Discriminated union for connection states
 export type ConnectedMcpConnection = {
@@ -149,6 +150,7 @@ const McpSettingsSchema = z.object({
 
 export class McpHub {
 	private providerRef: WeakRef<ClineProvider>
+	private settingsDirectory?: string
 	private disposables: vscode.Disposable[] = []
 	private settingsWatcher?: vscode.FileSystemWatcher
 	private fileWatchers: Map<string, FSWatcher[]> = new Map()
@@ -162,6 +164,9 @@ export class McpHub {
 	private flagResetTimer?: NodeJS.Timeout
 	private sanitizedNameRegistry: Map<string, string> = new Map()
 	private initializationPromise: Promise<void>
+	private reconnectTimers: Map<McpConnection, NodeJS.Timeout> = new Map()
+	private reconnecting?: Promise<void>
+	private mcpEnabledOverride?: boolean
 
 	constructor(provider: ClineProvider) {
 		this.providerRef = new WeakRef(provider)
@@ -439,15 +444,20 @@ export class McpHub {
 	}
 
 	private async cleanupProjectMcpServers(): Promise<void> {
-		// Disconnect and remove all project MCP servers
-		const projectConnections = this.connections.filter((conn) => conn.server.source === "project")
+		// A running retry could re-add a deleted project server.
+		await this.waitForReconnect()
+		this.isConnecting = true
+		try {
+			const projectConnections = this.connections.filter((conn) => conn.server.source === "project")
 
-		for (const conn of projectConnections) {
-			await this.deleteConnection(conn.server.name, "project")
+			for (const conn of projectConnections) {
+				await this.deleteConnection(conn.server.name, "project")
+			}
+
+			await this.updateServerConnections({}, "project", false)
+		} finally {
+			this.isConnecting = false
 		}
-
-		// Clear project servers from the connections list
-		await this.updateServerConnections({}, "project", false)
 	}
 
 	getServers(): McpServer[] {
@@ -485,14 +495,14 @@ export class McpHub {
 	}
 
 	async getMcpSettingsFilePath(): Promise<string> {
+		// Re-read to follow storage-folder changes; retain the directory for retries after view disposal.
 		const provider = this.providerRef.deref()
-		if (!provider) {
+		if (provider) {
+			this.settingsDirectory = await provider.ensureSettingsDirectoryExists()
+		} else if (!this.settingsDirectory) {
 			throw new Error("Provider not available")
 		}
-		const mcpSettingsFilePath = path.join(
-			await provider.ensureSettingsDirectoryExists(),
-			GlobalFileNames.mcpSettings,
-		)
+		const mcpSettingsFilePath = path.join(this.settingsDirectory, GlobalFileNames.mcpSettings)
 		const fileExists = await fileExistsAtPath(mcpSettingsFilePath)
 		if (!fileExists) {
 			await fs.writeFile(
@@ -610,18 +620,14 @@ export class McpHub {
 	}
 
 	/**
-	 * Creates a placeholder connection for disabled servers or when MCP is globally disabled
-	 * @param name The server name
-	 * @param config The server configuration
-	 * @param source The source of the server (global or project)
-	 * @param reason The reason for creating a placeholder (mcpDisabled or serverDisabled)
-	 * @returns A placeholder DisconnectedMcpConnection object
+	 * Disconnected placeholder for disabled servers or failed startup; source is global or project.
+	 * @param reason The disable reason, if applicable
 	 */
 	private createPlaceholderConnection(
 		name: string,
 		config: z.infer<typeof ServerConfigSchema>,
 		source: "global" | "project",
-		reason: DisableReason,
+		reason?: DisableReason,
 	): DisconnectedMcpConnection {
 		return {
 			type: "disconnected",
@@ -644,6 +650,10 @@ export class McpHub {
 	 * @returns Promise<boolean> indicating if MCP is enabled
 	 */
 	private async isMcpEnabled(): Promise<boolean> {
+		// The caller stores the new setting only after handleMcpEnabledChange returns.
+		if (this.mcpEnabledOverride !== undefined) {
+			return this.mcpEnabledOverride
+		}
 		const provider = this.providerRef.deref()
 		if (!provider) {
 			return true // Default to enabled if provider is not available
@@ -730,25 +740,6 @@ export class McpHub {
 					},
 					stderr: "pipe",
 				})
-
-				// Set up stdio specific error handling
-				transport.onerror = async (error) => {
-					console.error(`Transport error for "${name}":`, error)
-					const connection = this.findConnection(name, source)
-					if (connection) {
-						connection.server.status = "disconnected"
-						this.appendErrorMessage(connection, error instanceof Error ? error.message : `${error}`)
-					}
-					await this.notifyWebviewOfServerChanges()
-				}
-
-				transport.onclose = async () => {
-					const connection = this.findConnection(name, source)
-					if (connection) {
-						connection.server.status = "disconnected"
-					}
-					await this.notifyWebviewOfServerChanges()
-				}
 
 				// transport.stderr is only available after the process has been started. However we can't start it separately from the .connect() call because it also starts the transport. And we can't place this after the connect call since we need to capture the stderr stream before the connection is established, in order to capture errors during the connection process.
 				// As a workaround, we start the transport ourselves, and then monkey-patch the start method to no-op so that .connect() doesn't try to start it again.
@@ -874,6 +865,32 @@ export class McpHub {
 			}
 			this.connections.push(connection)
 
+			if (configInjected.type === "stdio") {
+				// Client.connect() replaces transport callbacks. Observe STDIO disconnects on the client;
+				// errors like unparsable stdout do not end the process, but onclose reports disconnects.
+				client.onerror = async (error) => {
+					console.error(`Transport error for "${name}":`, error)
+					if (this.findConnection(name, source) !== connection) {
+						return
+					}
+					this.appendErrorMessage(connection, error instanceof Error ? error.message : `${error}`)
+					await this.notifyWebviewOfServerChangesSafely()
+				}
+				client.onclose = async () => {
+					// The SDK fires onclose twice for an intentional close; only the current connection reports.
+					if (this.findConnection(name, source) !== connection) {
+						return
+					}
+					connection.server.status = "disconnected"
+					// Tool consumers do not check status, so a dead server must not keep offering tools.
+					connection.server.tools = []
+					connection.server.resources = []
+					connection.server.resourceTemplates = []
+					this.scheduleReconnect(connection)
+					await this.notifyWebviewOfServerChangesSafely()
+				}
+			}
+
 			// Connect (this will automatically start the transport)
 			await client.connect(transport)
 			connection.server.status = "connected"
@@ -886,12 +903,96 @@ export class McpHub {
 			connection.server.resourceTemplates = await this.fetchResourceTemplatesList(name, source)
 		} catch (error) {
 			// Update status with error
-			const connection = this.findConnection(name, source)
+			let connection = this.findConnection(name, source)
+			if (!connection && config.type === "stdio") {
+				connection = this.createPlaceholderConnection(name, config, source)
+				this.connections.push(connection)
+			}
 			if (connection) {
 				connection.server.status = "disconnected"
 				this.appendErrorMessage(connection, error instanceof Error ? error.message : `${error}`)
+				if (config.type === "stdio") {
+					this.scheduleReconnect(connection)
+				}
 			}
 			throw error
+		}
+	}
+
+	// Local dependencies such as Docker may become available after the initial connection attempt.
+	private scheduleReconnect(connection: McpConnection): void {
+		const { name, source = "global" } = connection.server
+		if (
+			this.isDisposed ||
+			connection.server.disabled ||
+			this.findConnection(name, source) !== connection ||
+			this.reconnectTimers.has(connection)
+		) {
+			return
+		}
+
+		const timer = setTimeout(() => {
+			this.reconnectTimers.delete(connection)
+			if (
+				this.isDisposed ||
+				connection.server.disabled ||
+				connection.server.status !== "disconnected" ||
+				this.findConnection(name, source) !== connection
+			) {
+				return
+			}
+			if (this.isConnecting) {
+				this.scheduleReconnect(connection)
+				return
+			}
+			const attempt = this.reconnectConnection(connection).finally(() => {
+				if (this.reconnecting === attempt) {
+					this.reconnecting = undefined
+				}
+			})
+			this.reconnecting = attempt
+		}, 30_000)
+		timer.unref()
+		this.reconnectTimers.set(connection, timer)
+	}
+
+	private async reconnectConnection(connection: McpConnection): Promise<void> {
+		const { name, source = "global" } = connection.server
+		this.isConnecting = true
+		try {
+			const config = await this.readServerConfigFromFile(name, source)
+			if (this.isDisposed || this.findConnection(name, source) !== connection || !(await this.isMcpEnabled())) {
+				return
+			}
+			await this.connectToServer(name, config, source)
+		} catch (error) {
+			console.error(`Failed to reconnect MCP server ${name}:`, error)
+			// connectToServer replaces the connection and records its errors; only earlier failures belong here.
+			if (this.findConnection(name, source) === connection) {
+				this.appendErrorMessage(connection, error instanceof Error ? error.message : String(error))
+				this.scheduleReconnect(connection)
+			}
+		} finally {
+			this.isConnecting = false
+		}
+		if (!this.isDisposed) {
+			await this.notifyWebviewOfServerChangesSafely()
+		}
+	}
+
+	// SDK callback rejections are unhandled; a rejected retry would lose an awaiting caller's MCP-off change.
+	private async notifyWebviewOfServerChangesSafely(): Promise<void> {
+		try {
+			await this.notifyWebviewOfServerChanges()
+		} catch (error) {
+			console.error("Failed to notify views of MCP server changes:", error)
+		}
+	}
+
+	// Refresh, restart and MCP-off would otherwise be dropped or raced by an in-flight retry.
+	private async waitForReconnect(): Promise<void> {
+		while (this.reconnecting) {
+			await this.reconnecting
 		}
 	}
 
@@ -1088,6 +1189,12 @@ export class McpHub {
 				}
 			} catch (error) {
 				console.error(`Failed to close transport for ${name}:`, error)
+			} finally {
+				const timer = this.reconnectTimers.get(connection)
+				if (timer) {
+					clearTimeout(timer)
+					this.reconnectTimers.delete(connection)
+				}
 			}
 		}
 
@@ -1112,8 +1219,19 @@ export class McpHub {
 		manageConnectingState: boolean = true,
 	): Promise<void> {
 		if (manageConnectingState) {
+			await this.waitForReconnect()
 			this.isConnecting = true
 		}
+		try {
+			await this.applyServerConnections(newServers, source)
+		} finally {
+			if (manageConnectingState) {
+				this.isConnecting = false
+			}
+		}
+	}
+
+	private async applyServerConnections(newServers: Record<string, any>, source: "global" | "project"): Promise<void> {
 		this.removeAllFileWatchers()
 		// Filter connections by source
 		const currentConnections = this.connections.filter(
@@ -1170,9 +1288,6 @@ export class McpHub {
 			// If server exists with same config, do nothing
 		}
 		await this.notifyWebviewOfServerChanges()
-		if (manageConnectingState) {
-			this.isConnecting = false
-		}
 	}
 
 	private setupFileWatcher(
@@ -1252,12 +1367,17 @@ export class McpHub {
 	}
 
 	async restartConnection(serverName: string, source?: "global" | "project"): Promise<void> {
+		await this.waitForReconnect()
 		this.isConnecting = true
-
-		// Check if MCP is globally enabled
-		const mcpEnabled = await this.isMcpEnabled()
-		if (!mcpEnabled) {
+		try {
+			await this.restartConnectionLocked(serverName, source)
+		} finally {
 			this.isConnecting = false
+		}
+	}
+
+	private async restartConnectionLocked(serverName: string, source?: "global" | "project"): Promise<void> {
+		if (!(await this.isMcpEnabled())) {
 			return
 		}
 
@@ -1290,34 +1410,32 @@ export class McpHub {
 		}
 
 		await this.notifyWebviewOfServerChanges()
-		this.isConnecting = false
 	}
 
 	public async refreshAllConnections(): Promise<void> {
+		await this.waitForReconnect()
 		if (this.isConnecting) {
-			return
-		}
-
-		// Check if MCP is globally enabled
-		const mcpEnabled = await this.isMcpEnabled()
-		if (!mcpEnabled) {
-			// Clear all existing connections
-			const existingConnections = [...this.connections]
-			for (const conn of existingConnections) {
-				await this.deleteConnection(conn.server.name, conn.server.source)
-			}
-
-			// Still initialize servers to track them, but they won't connect
-			await this.initializeMcpServers("global")
-			await this.initializeMcpServers("project")
-
-			await this.notifyWebviewOfServerChanges()
 			return
 		}
 
 		this.isConnecting = true
 
 		try {
+			const mcpEnabled = await this.isMcpEnabled()
+			if (!mcpEnabled) {
+				const existingConnections = [...this.connections]
+				for (const conn of existingConnections) {
+					await this.deleteConnection(conn.server.name, conn.server.source)
+				}
+
+				// Still initialize servers to track them, but they won't connect
+				await this.initializeMcpServers("global")
+				await this.initializeMcpServers("project")
+
+				await this.notifyWebviewOfServerChanges()
+				return
+			}
+
 			const globalPath = await this.getMcpSettingsFilePath()
 			let globalServers: Record<string, any> = {}
 			try {
@@ -1407,23 +1525,25 @@ export class McpHub {
 		// Send sorted servers to webview
 		const targetProvider: ClineProvider | undefined = this.providerRef.deref()
 
+		const serversToSend = sortedConnections.map((connection) => connection.server)
+
+		const message = {
+			type: "mcpServers" as const,
+			mcpServers: serversToSend,
+		}
+
+		if (McpServerManager.notifyProviders(message)) {
+			return
+		}
+
 		if (targetProvider) {
-			const serversToSend = sortedConnections.map((connection) => connection.server)
-
-			const message = {
-				type: "mcpServers" as const,
-				mcpServers: serversToSend,
-			}
-
 			try {
 				await targetProvider.postMessageToWebview(message)
 			} catch (error) {
 				console.error("[McpHub] Error calling targetProvider.postMessageToWebview:", error)
 			}
 		} else {
-			console.error(
-				"[McpHub] No target provider available (neither from getInstance nor providerRef) - cannot send mcpServers message to webview",
-			)
+			console.error("[McpHub] No provider registered - cannot send mcpServers message to webview")
 		}
 	}
 
@@ -1432,6 +1552,9 @@ export class McpHub {
 		disabled: boolean,
 		source?: "global" | "project",
 	): Promise<void> {
+		// A retry finishing after the flag is set would leave a disabled server connected.
+		await this.waitForReconnect()
+		this.isConnecting = true
 		try {
 			// Find the connection to determine if it's a global or project server
 			const connection = this.findConnection(serverName, source)
@@ -1482,6 +1605,8 @@ export class McpHub {
 		} catch (error) {
 			this.showErrorMessage(`Failed to update server ${serverName} state`, error)
 			throw error
+		} finally {
+			this.isConnecting = false
 		}
 	}
 
@@ -1899,7 +2024,17 @@ export class McpHub {
 	 * @returns Promise<void>
 	 */
 	async handleMcpEnabledChange(enabled: boolean): Promise<void> {
+		this.mcpEnabledOverride = enabled
+		try {
+			await this.applyMcpEnabledChange(enabled)
+		} finally {
+			this.mcpEnabledOverride = undefined
+		}
+	}
+
+	private async applyMcpEnabledChange(enabled: boolean): Promise<void> {
 		if (!enabled) {
+			await this.waitForReconnect()
 			// If MCP is being disabled, disconnect all servers with error handling
 			const existingConnections = [...this.connections]
 			const disconnectionErrors: Array<{ serverName: string; error: string }> = []
@@ -1953,6 +2088,12 @@ export class McpHub {
 		}
 
 		this.isDisposed = true
+
+		for (const timer of this.reconnectTimers.values()) {
+			clearTimeout(timer)
+		}
+		this.reconnectTimers.clear()
+		await this.reconnecting
 
 		// Clear all debounce timers
 		for (const timer of this.configChangeDebounceTimers.values()) {
