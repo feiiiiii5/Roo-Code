@@ -381,6 +381,10 @@ Common issues and solutions:
 * **Tool Not Available:** Confirm the server is properly implementing the tool and it's not disabled in settings
 * **Slow Performance:** Try adjusting the network timeout value for the specific MCP server
 
+**Local Server Failed or Disconnected:** Roo retries enabled STDIO servers every 30 seconds after a failed start or unexpected disconnect. For Docker-based servers, start Docker Desktop; Roo reconnects and reloads tools without restarting VS Code. Disabling or removing a server cancels pending retries.
+
+Roo's sidebar and editor views share connection status and tool updates within one VS Code window.
+
 ---
 
 ## Platform-Specific MCP Configuration Examples
