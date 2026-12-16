@@ -51,6 +51,7 @@ const LEAKED_TOOL_CALL_START = /<\/?(?:antml:)?function_calls(?:\s|>)|<(?:antml:
 let salvageRequestIndex = 0
 
 const MAX_PARTIAL_INVOKE_CARRY = 64
+const FINAL_OUTPUT_TOKEN_COUNT_TIMEOUT_MS = 5_000
 
 export function trailingPartialToolMarkerLength(text: string): number {
 	const tailStart = text.lastIndexOf("<")
@@ -1110,9 +1111,11 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 				this.internalCountTokens(accumulatedText),
 				new Promise<number>((resolve) => {
 					timer = setTimeout(() => {
-						requestCancellation?.cancel()
+						console.warn("Roo Code <Language Model API>: Final output token count timed out")
+						// Remove the expired source without disturbing a newer request.
+						if (this.currentRequestCancellation === requestCancellation) this.ensureCleanState()
 						resolve(0)
-					}, 5_000)
+					}, FINAL_OUTPUT_TOKEN_COUNT_TIMEOUT_MS)
 				}),
 			]).finally(() => clearTimeout(timer))
 

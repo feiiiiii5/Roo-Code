@@ -284,6 +284,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	idleAsk?: ClineMessage
 	resumableAsk?: ClineMessage
 	interactiveAsk?: ClineMessage
+	private _pendingAsk?: { type: ClineAsk; ts: number }
 
 	didFinishAbortingStream = false
 	abandoned = false
@@ -1448,6 +1449,8 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			}
 		}
 
+		this._pendingAsk = { type, ts: askTs }
+
 		try {
 			await this.waitForTaskCondition(
 				() => {
@@ -1483,6 +1486,10 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				throw new TaskStoppedError()
 			}
 		} finally {
+			// A superseding ask may already own the slot; only clear our own.
+			if (this._pendingAsk?.ts === askTs) {
+				this._pendingAsk = undefined
+			}
 			timeouts.forEach((timeout) => clearTimeout(timeout))
 			if (this.autoApprovalTimeoutRef && timeouts.includes(this.autoApprovalTimeoutRef)) {
 				this.autoApprovalTimeoutRef = undefined
@@ -4697,6 +4704,11 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		}
 
 		return TaskStatus.Running
+	}
+
+	/** The ask type this task is blocked on right now, without the status delay of `taskAsk`. */
+	public get pendingAsk(): ClineAsk | undefined {
+		return this._pendingAsk?.type
 	}
 
 	public get taskAsk(): ClineMessage | undefined {

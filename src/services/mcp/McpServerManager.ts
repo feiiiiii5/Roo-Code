@@ -1,6 +1,7 @@
 import * as vscode from "vscode"
 import { McpHub } from "./McpHub"
 import { ClineProvider } from "../../core/webview/ClineProvider"
+import type { ExtensionMessage } from "@roo-code/types"
 
 /**
  * Singleton manager for MCP server instances.
@@ -64,12 +65,13 @@ export class McpServerManager {
 	/**
 	 * Notify all registered providers of server state changes.
 	 */
-	static notifyProviders(message: any): void {
+	static notifyProviders(message: ExtensionMessage): boolean {
 		this.providers.forEach((provider) => {
 			provider.postMessageToWebview(message).catch((error) => {
 				console.error("Failed to notify provider:", error)
 			})
 		})
+		return this.providers.size > 0
 	}
 
 	/**

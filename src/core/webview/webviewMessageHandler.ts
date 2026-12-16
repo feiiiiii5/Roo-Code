@@ -56,7 +56,7 @@ import { exportSettings, importSettingsWithFeedback } from "../config/importExpo
 import { getOpenAiModels } from "../../api/providers/openai"
 import { getVsCodeLmModels } from "../../api/providers/vscode-lm"
 import { openMention } from "../mentions"
-import { resolveImageMentions } from "../mentions/resolveImageMentions"
+import { resolveIncomingImages as resolveIncomingImagesForTask } from "./resolveIncomingImages"
 import { RooIgnoreController } from "../ignore/RooIgnoreController"
 import { getWorkspacePath } from "../../utils/path"
 import { isPathOutsideWorkspace } from "../../utils/pathUtils"
@@ -176,25 +176,8 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 		return commandList
 	}
 
-	/**
-	 * Resolves image file mentions in incoming messages.
-	 * Matches read_file behavior: respects size limits and model capabilities.
-	 */
-	const resolveIncomingImages = async (payload: { text?: string; images?: string[] }) => {
-		const text = payload.text ?? ""
-		const images = payload.images
-		const currentTask = provider.getCurrentTask()
-		const state = await provider.getState()
-		const resolved = await resolveImageMentions({
-			text,
-			images,
-			cwd: getCurrentCwd(),
-			rooIgnoreController: currentTask?.rooIgnoreController,
-			maxImageFileSize: state.maxImageFileSize,
-			maxTotalImageSize: state.maxTotalImageSize,
-		})
-		return resolved
-	}
+	const resolveIncomingImages = (payload: { text?: string; images?: string[] }) =>
+		resolveIncomingImagesForTask(provider, payload)
 	/**
 	 * Shared utility to find message indices based on timestamp.
 	 * When multiple messages share the same timestamp (e.g., after condense),

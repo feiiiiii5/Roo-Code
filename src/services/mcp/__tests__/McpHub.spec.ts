@@ -1,4 +1,5 @@
 import fs from "fs/promises"
+import * as vscode from "vscode"
 
 import type { Mock } from "vitest"
 import type { ExtensionContext, Uri } from "vscode"
@@ -7,6 +8,8 @@ import type { ClineProvider } from "../../../core/webview/ClineProvider"
 
 import type { McpHub as McpHubType, McpConnection, ConnectedMcpConnection, DisconnectedMcpConnection } from "../McpHub"
 import { ServerConfigSchema, McpHub } from "../McpHub"
+import { McpServerManager } from "../McpServerManager"
+import { getMcpServerTools } from "../../../core/prompts/tools/native-tools/mcp_server"
 
 // Mock fs/promises before importing anything that uses it
 vi.mock("fs/promises", () => ({
@@ -2016,6 +2019,702 @@ describe("McpHub", () => {
 			expect(server!.server.status).toBe("disconnected")
 			expect(server!.client).toBeNull()
 			expect(server!.transport).toBeNull()
+		})
+	})
+
+	describe("Automatic stdio reconnection", () => {
+		let startTransport: Mock
+		let connectClient: Mock
+		let transports: Array<{
+			start: Mock
+			close: Mock
+			stderr: { on: Mock }
+			onclose?: () => unknown
+			onerror?: (error: Error) => unknown
+		}>
+		let serverConfig: { command: string; args: string[]; disabled: boolean }
+
+		beforeEach(async () => {
+			await mcpHub.waitUntilReady()
+			await mcpHub.dispose()
+			vi.useFakeTimers()
+			vi.clearAllMocks()
+
+			vi.mocked(fs.access).mockResolvedValue(undefined)
+			serverConfig = { command: "docker", args: ["run", "-i", "--rm", "github-mcp-server"], disabled: false }
+			vi.mocked(fs.readFile).mockImplementation(async (file) =>
+				JSON.stringify({
+					mcpServers: String(file).endsWith("mcp_settings.json") ? { github: serverConfig } : {},
+				}),
+			)
+
+			startTransport = vi.fn().mockResolvedValue(undefined)
+			connectClient = vi.fn().mockResolvedValue(undefined)
+			transports = []
+
+			const stdioModule = await import("@modelcontextprotocol/sdk/client/stdio.js")
+			const StdioClientTransport = stdioModule.StdioClientTransport as ReturnType<typeof vi.fn>
+			StdioClientTransport.mockImplementation(() => {
+				const transport: (typeof transports)[number] = {
+					start: startTransport,
+					// The real SDK calls onclose synchronously inside close().
+					close: vi.fn(async () => {
+						transport.onclose?.()
+					}),
+					stderr: { on: vi.fn() },
+				}
+				transports.push(transport)
+				return transport
+			})
+
+			const clientModule = await import("@modelcontextprotocol/sdk/client/index.js")
+			const Client = clientModule.Client as ReturnType<typeof vi.fn>
+			// Match SDK callback replacement and forwarding to the client.
+			Client.mockImplementation(() => {
+				const client: Record<string, any> = {}
+				client.connect = vi.fn(async (transport: (typeof transports)[number]) => {
+					transport.onclose = () => client.onclose?.()
+					transport.onerror = (error) => client.onerror?.(error)
+					return connectClient(transport)
+				})
+				return Object.assign(client, {
+					close: vi.fn().mockResolvedValue(undefined),
+					getInstructions: vi.fn(),
+					request: vi.fn().mockImplementation(async ({ method }: { method: string }) => {
+						if (method === "tools/list") {
+							return { tools: [{ name: "get_me", inputSchema: { type: "object" } }] }
+						}
+						if (method === "tools/call") {
+							return { content: [{ type: "text", text: "GitHub request succeeded" }] }
+						}
+						return { resources: [], resourceTemplates: [] }
+					}),
+				})
+			})
+		})
+
+		afterEach(async () => {
+			await mcpHub.dispose()
+			vi.clearAllTimers()
+			vi.useRealTimers()
+		})
+
+		it.each(["start", "handshake"])(
+			"recovers tool discovery and calls after repeated %s failures",
+			async (phase) => {
+				const failure = new Error("Docker engine is not available")
+				const failingOperation = phase === "start" ? startTransport : connectClient
+				failingOperation.mockRejectedValueOnce(failure).mockRejectedValueOnce(failure)
+
+				mcpHub = new McpHub(mockProvider as ClineProvider)
+				await mcpHub.waitUntilReady()
+
+				expect(mcpHub.getServers()).toEqual([
+					expect.objectContaining({ name: "github", status: "disconnected", error: failure.message }),
+				])
+				expect(getMcpServerTools(mcpHub)).toEqual([])
+
+				await vi.advanceTimersByTimeAsync(29_999)
+				expect(startTransport).toHaveBeenCalledTimes(1)
+				await vi.advanceTimersByTimeAsync(1)
+				expect(startTransport).toHaveBeenCalledTimes(2)
+				expect(mcpHub.getServers()[0].status).toBe("disconnected")
+
+				await vi.advanceTimersByTimeAsync(30_000)
+				expect(startTransport).toHaveBeenCalledTimes(3)
+				expect(mcpHub.getServers()[0].status).toBe("connected")
+				expect(getMcpServerTools(mcpHub)).toEqual([
+					expect.objectContaining({
+						function: expect.objectContaining({ name: "mcp--github--get_me" }),
+					}),
+				])
+				await expect(mcpHub.callTool("github", "get_me", {}, "global")).resolves.toEqual({
+					content: [{ type: "text", text: "GitHub request succeeded" }],
+				})
+			},
+		)
+
+		it.each(["sse", "streamable-http"])("does not retry %s servers", async (type) => {
+			vi.mocked(fs.readFile).mockImplementation(async (file) =>
+				JSON.stringify({
+					mcpServers: String(file).endsWith("mcp_settings.json")
+						? { remote: { type, url: "http://localhost:3000/mcp" } }
+						: {},
+				}),
+			)
+			connectClient.mockRejectedValue(new Error("refused"))
+			mcpHub = new McpHub(mockProvider as ClineProvider)
+			await mcpHub.waitUntilReady()
+
+			await vi.advanceTimersByTimeAsync(90_000)
+			expect(connectClient).toHaveBeenCalledTimes(1)
+			expect((mcpHub as any).reconnectTimers.size).toBe(0)
+		})
+
+		it("defers a due retry while another connection operation is running", async () => {
+			connectClient.mockRejectedValueOnce(new Error("Docker engine is not available"))
+			mcpHub = new McpHub(mockProvider as ClineProvider)
+			await mcpHub.waitUntilReady()
+			;(mcpHub as any).isConnecting = true
+
+			await vi.advanceTimersByTimeAsync(30_000)
+			expect(startTransport).toHaveBeenCalledTimes(1)
+			;(mcpHub as any).isConnecting = false
+			await vi.advanceTimersByTimeAsync(30_000)
+			expect(startTransport).toHaveBeenCalledTimes(2)
+			expect(mcpHub.getServers()[0].status).toBe("connected")
+		})
+
+		it("retries with the configuration re-read from the settings file", async () => {
+			connectClient.mockRejectedValueOnce(new Error("Docker engine is not available"))
+			mcpHub = new McpHub(mockProvider as ClineProvider)
+			await mcpHub.waitUntilReady()
+			serverConfig.args = ["run", "-i", "--rm", "github-mcp-server:v2"]
+
+			await vi.advanceTimersByTimeAsync(30_000)
+			const stdioModule = await import("@modelcontextprotocol/sdk/client/stdio.js")
+			const lastCall = vi.mocked(stdioModule.StdioClientTransport).mock.calls.at(-1)
+			expect(lastCall?.[0].args).toContain("github-mcp-server:v2")
+		})
+
+		it("does not revive a configuration replaced while its retry is pending", async () => {
+			connectClient.mockRejectedValueOnce(new Error("Docker engine is not available"))
+			mcpHub = new McpHub(mockProvider as ClineProvider)
+			await mcpHub.waitUntilReady()
+
+			const replacement = { ...serverConfig, args: ["run", "-i", "--rm", "github-mcp-server:v2"] }
+			await mcpHub.updateServerConnections({ github: replacement }, "global")
+			expect(startTransport).toHaveBeenCalledTimes(2)
+
+			await vi.advanceTimersByTimeAsync(60_000)
+			expect(startTransport).toHaveBeenCalledTimes(2)
+			expect(mcpHub.getServers()[0].status).toBe("connected")
+		})
+
+		it.each([false, true])("recovers with no registered views when provider released is %s", async (released) => {
+			connectClient.mockRejectedValueOnce(new Error("Docker engine is not available"))
+			mockProvider.context!.globalState.update = vi.fn().mockResolvedValue(undefined)
+			try {
+				mcpHub = await McpServerManager.getInstance(mockProvider.context!, mockProvider as ClineProvider)
+				McpServerManager.unregisterProvider(mockProvider as ClineProvider)
+				expect(McpServerManager.notifyProviders({ type: "mcpServers", mcpServers: [] })).toBe(false)
+				if (released) {
+					;(mcpHub as any).providerRef = { deref: () => undefined }
+				}
+
+				await vi.advanceTimersByTimeAsync(60_000)
+				expect(mcpHub.getServers()[0].status).toBe("connected")
+				expect(startTransport).toHaveBeenCalledTimes(2)
+			} finally {
+				await McpServerManager.cleanup(mockProvider.context!)
+			}
+		})
+
+		it("follows a settings directory change while the provider is available", async () => {
+			mcpHub = new McpHub(mockProvider as ClineProvider)
+			await mcpHub.waitUntilReady()
+			vi.mocked(mockProvider.ensureSettingsDirectoryExists!).mockResolvedValue("/new/settings/path")
+
+			expect(await mcpHub.getMcpSettingsFilePath()).toMatch(/new[\\/]settings[\\/]path[\\/]mcp_settings\.json$/)
+		})
+
+		it("retries from the changed settings directory and retains it after the provider is released", async () => {
+			connectClient.mockRejectedValueOnce(new Error("Docker engine is not available"))
+			connectClient.mockRejectedValueOnce(new Error("Docker engine is still unavailable"))
+			mcpHub = new McpHub(mockProvider as ClineProvider)
+			await mcpHub.waitUntilReady()
+			vi.mocked(mockProvider.ensureSettingsDirectoryExists!).mockResolvedValue("/new/settings/path")
+			const replacementConfig = { ...serverConfig, args: ["run", "-i", "--rm", "github-mcp-server:v2"] }
+			vi.mocked(fs.readFile)
+				.mockClear()
+				.mockImplementation(async (file) =>
+					JSON.stringify({
+						mcpServers: /new[\\/]settings[\\/]path[\\/]mcp_settings\.json$/.test(String(file))
+							? { github: replacementConfig }
+							: { github: serverConfig },
+					}),
+				)
+
+			await vi.advanceTimersByTimeAsync(30_000)
+			expect(startTransport).toHaveBeenCalledTimes(2)
+			expect(mcpHub.getServers()[0].status).toBe("disconnected")
+			expect(fs.readFile).toHaveBeenCalledWith(
+				expect.stringMatching(/new[\\/]settings[\\/]path[\\/]mcp_settings\.json$/),
+				"utf-8",
+			)
+			;(mcpHub as any).providerRef = { deref: () => undefined }
+			vi.mocked(fs.readFile).mockClear()
+
+			await vi.advanceTimersByTimeAsync(30_000)
+			const stdioModule = await import("@modelcontextprotocol/sdk/client/stdio.js")
+			expect(vi.mocked(stdioModule.StdioClientTransport).mock.calls.at(-1)?.[0].args).toContain(
+				"github-mcp-server:v2",
+			)
+			expect(startTransport).toHaveBeenCalledTimes(3)
+			expect(mcpHub.getServers()[0].status).toBe("connected")
+			expect(getMcpServerTools(mcpHub)).toHaveLength(1)
+			expect(fs.readFile).toHaveBeenCalledWith(
+				expect.stringMatching(/new[\\/]settings[\\/]path[\\/]mcp_settings\.json$/),
+				"utf-8",
+			)
+		})
+
+		it("uses the last known settings directory once the provider is released", async () => {
+			mcpHub = new McpHub(mockProvider as ClineProvider)
+			await mcpHub.waitUntilReady()
+			const ensureSettingsDirectory = vi.mocked(mockProvider.ensureSettingsDirectoryExists!)
+			ensureSettingsDirectory.mockResolvedValue("/new/settings/path")
+			await mcpHub.getMcpSettingsFilePath()
+			;(mcpHub as any).providerRef = { deref: () => undefined }
+			ensureSettingsDirectory.mockClear()
+
+			expect(await mcpHub.getMcpSettingsFilePath()).toMatch(/new[\\/]settings[\\/]path[\\/]mcp_settings\.json$/)
+			expect(ensureSettingsDirectory).not.toHaveBeenCalled()
+		})
+
+		it("keeps retrying when no view accepts updates", async () => {
+			vi.mocked(mockProvider.postMessageToWebview!).mockRejectedValue(new Error("no webview"))
+			connectClient.mockRejectedValueOnce(new Error("Docker engine is not available"))
+			mcpHub = new McpHub(mockProvider as ClineProvider)
+			await mcpHub.waitUntilReady()
+
+			await vi.advanceTimersByTimeAsync(30_000)
+			expect(mcpHub.getServers()[0].status).toBe("connected")
+		})
+
+		it("keeps a connected server connected after a non-fatal transport error", async () => {
+			mcpHub = new McpHub(mockProvider as ClineProvider)
+			await mcpHub.waitUntilReady()
+
+			await transports[0].onerror?.(new Error("bad JSON line"))
+			expect(mcpHub.getServers()[0]).toEqual(expect.objectContaining({ status: "connected" }))
+			expect(mcpHub.getServers()[0].errorHistory).toHaveLength(1)
+		})
+
+		it("recovers an unexpectedly closed transport without letting stale close events disconnect its replacement", async () => {
+			mcpHub = new McpHub(mockProvider as ClineProvider)
+			await mcpHub.waitUntilReady()
+			const originalOnClose = transports[0].onclose
+
+			await originalOnClose?.()
+			expect(mcpHub.getServers()[0].status).toBe("disconnected")
+			expect(getMcpServerTools(mcpHub)).toEqual([])
+
+			await vi.advanceTimersByTimeAsync(30_000)
+			expect(startTransport).toHaveBeenCalledTimes(2)
+			expect(mcpHub.getServers()[0].status).toBe("connected")
+
+			await originalOnClose?.()
+			await vi.advanceTimersByTimeAsync(30_000)
+			expect(startTransport).toHaveBeenCalledTimes(2)
+			expect(mcpHub.getServers()[0].status).toBe("connected")
+		})
+
+		it("recovers a project server without changing the same-named global server", async () => {
+			mcpHub = new McpHub(mockProvider as ClineProvider)
+			await mcpHub.waitUntilReady()
+			const globalConnection = mcpHub.connections[0]
+			const projectConfig = { ...serverConfig, args: ["project-server.js"] }
+			vi.spyOn(mcpHub as any, "getProjectMcpPath").mockResolvedValue("/project/.roo/mcp.json")
+			vi.mocked(fs.readFile).mockImplementation(async (file) =>
+				JSON.stringify({
+					mcpServers: { github: String(file).endsWith("mcp_settings.json") ? serverConfig : projectConfig },
+				}),
+			)
+			connectClient.mockRejectedValueOnce(new Error("project dependency unavailable"))
+			await mcpHub.updateServerConnections({ github: projectConfig }, "project")
+			expect(mcpHub.isConnecting).toBe(false)
+
+			await vi.advanceTimersByTimeAsync(30_000)
+
+			expect(mcpHub.connections.find((connection) => connection.server.source === "global")).toBe(
+				globalConnection,
+			)
+			expect(globalConnection.server.status).toBe("connected")
+			expect(
+				mcpHub.getServers().find((server) => server.source === "project"),
+				JSON.stringify(mcpHub.getServers()),
+			).toMatchObject({
+				status: "connected",
+			})
+			expect(startTransport).toHaveBeenCalledTimes(3)
+		})
+
+		it("ignores a second close and a late error after intentional replacement", async () => {
+			mcpHub = new McpHub(mockProvider as ClineProvider)
+			await mcpHub.waitUntilReady()
+			const originalTransport = transports[0]
+
+			await mcpHub.updateServerConnections({ github: { ...serverConfig, args: ["replacement.js"] } }, "global")
+			expect(originalTransport.close).toHaveBeenCalledTimes(1)
+			const replacement = mcpHub.getServers()[0]
+			const snapshot = JSON.parse(JSON.stringify(replacement))
+
+			await originalTransport.onclose?.()
+			await originalTransport.onerror?.(new Error("late obsolete error"))
+			await vi.advanceTimersByTimeAsync(60_000)
+
+			expect(mcpHub.getServers()[0]).toEqual(snapshot)
+			expect(startTransport).toHaveBeenCalledTimes(2)
+			expect((mcpHub as any).reconnectTimers.size).toBe(0)
+		})
+
+		it("refreshes tools, resources and templates after closure", async () => {
+			mcpHub = new McpHub(mockProvider as ClineProvider)
+			await mcpHub.waitUntilReady()
+			const connection = mcpHub.connections[0] as ConnectedMcpConnection
+			connection.server.resources = [{ uri: "test://old", name: "old" }]
+			connection.server.resourceTemplates = [{ uriTemplate: "test://old/{id}", name: "old" }]
+			connectClient.mockImplementationOnce(async () => {
+				const replacement = mcpHub.connections[0] as ConnectedMcpConnection
+				vi.mocked(replacement.client.request).mockImplementation(async ({ method }: any) => {
+					if (method === "tools/list") {
+						return { tools: [{ name: "new_tool", inputSchema: { type: "object" } }] }
+					}
+					if (method === "resources/list") {
+						return { resources: [{ uri: "test://new", name: "new" }] }
+					}
+					return { resourceTemplates: [{ uriTemplate: "test://new/{id}", name: "new" }] }
+				})
+			})
+
+			await transports[0].onclose?.()
+			expect(connection.server).toMatchObject({ tools: [], resources: [], resourceTemplates: [] })
+			await vi.advanceTimersByTimeAsync(30_000)
+
+			expect(mcpHub.getServers()[0]).toMatchObject({
+				status: "connected",
+				tools: [expect.objectContaining({ name: "new_tool" })],
+				resources: [{ uri: "test://new", name: "new" }],
+				resourceTemplates: [{ uriTemplate: "test://new/{id}", name: "new" }],
+			})
+			expect(getMcpServerTools(mcpHub)).toEqual([
+				expect.objectContaining({ function: expect.objectContaining({ name: "mcp--github--new_tool" }) }),
+			])
+		})
+
+		it("recovers after a transient settings read failure during a retry", async () => {
+			connectClient.mockRejectedValueOnce(new Error("Docker engine is not available"))
+			mcpHub = new McpHub(mockProvider as ClineProvider)
+			await mcpHub.waitUntilReady()
+			vi.mocked(fs.readFile).mockRejectedValueOnce(new Error("settings temporarily unavailable"))
+
+			await vi.advanceTimersByTimeAsync(30_000)
+			expect(startTransport).toHaveBeenCalledTimes(1)
+			expect(mcpHub.getServers()[0].error).toContain("settings temporarily unavailable")
+			await vi.advanceTimersByTimeAsync(30_000)
+			expect(startTransport).toHaveBeenCalledTimes(2)
+			expect(mcpHub.getServers()[0].status).toBe("connected")
+		})
+
+		it.each(["update", "restart"])(
+			"releases the connection flag after a failed %s notification",
+			async (operation) => {
+				connectClient.mockRejectedValueOnce(new Error("Docker engine is not available"))
+				mcpHub = new McpHub(mockProvider as ClineProvider)
+				await mcpHub.waitUntilReady()
+				const notify = vi.spyOn(mcpHub as any, "notifyWebviewOfServerChanges")
+				const failure = new Error("settings temporarily unavailable")
+				if (operation === "restart") {
+					notify.mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined)
+					connectClient.mockRejectedValueOnce(new Error("Docker engine is not available"))
+				}
+				notify.mockRejectedValueOnce(failure)
+				const request =
+					operation === "update"
+						? mcpHub.updateServerConnections(
+								{ github: JSON.parse(mcpHub.getServers()[0].config) },
+								"global",
+							)
+						: mcpHub.restartConnection("github", "global")
+				const outcome = request.then(
+					() => undefined,
+					(error: unknown) => error,
+				)
+				await vi.advanceTimersByTimeAsync(500)
+				expect(await outcome).toBe(failure)
+				notify.mockRestore()
+				const startsBeforeRetry = startTransport.mock.calls.length
+
+				await vi.advanceTimersByTimeAsync(90_000)
+				expect(startTransport).toHaveBeenCalledTimes(startsBeforeRetry + 1)
+				expect(mcpHub.isConnecting).toBe(false)
+				expect(mcpHub.getServers()[0].status).toBe("connected")
+			},
+		)
+
+		it("notifies both sidebar and editor webviews when the shared connection recovers", async () => {
+			connectClient.mockRejectedValueOnce(new Error("Docker engine is not available"))
+			mockProvider.context!.globalState.update = vi.fn().mockResolvedValue(undefined)
+			vi.mocked(mockProvider.postMessageToWebview!).mockResolvedValue(undefined)
+			const editorProvider: Partial<ClineProvider> = {
+				...mockProvider,
+				postMessageToWebview: vi.fn().mockResolvedValue(undefined),
+			}
+
+			try {
+				mcpHub = await McpServerManager.getInstance(mockProvider.context!, mockProvider as ClineProvider)
+				await McpServerManager.getInstance(mockProvider.context!, editorProvider as ClineProvider)
+				vi.mocked(mockProvider.postMessageToWebview!).mockClear()
+
+				await vi.advanceTimersByTimeAsync(30_000)
+
+				const message = expect.objectContaining({
+					type: "mcpServers",
+					mcpServers: expect.arrayContaining([
+						expect.objectContaining({
+							name: "github",
+							status: "connected",
+							tools: [expect.objectContaining({ name: "get_me" })],
+						}),
+					]),
+				})
+				expect(mockProvider.postMessageToWebview).toHaveBeenCalledWith(message)
+				expect(editorProvider.postMessageToWebview).toHaveBeenCalledWith(message)
+			} finally {
+				await McpServerManager.cleanup(mockProvider.context!)
+			}
+		})
+
+		it.each(["disable", "remove", "disable MCP", "dispose"])("cancels pending retries on %s", async (action) => {
+			connectClient.mockRejectedValueOnce(new Error("Docker engine is not available"))
+			mcpHub = new McpHub(mockProvider as ClineProvider)
+			await mcpHub.waitUntilReady()
+
+			if (action === "disable") {
+				serverConfig.disabled = true
+				await mcpHub.updateServerConnections({ github: serverConfig }, "global")
+			} else if (action === "remove") {
+				await mcpHub.updateServerConnections({}, "global")
+			} else if (action === "disable MCP") {
+				mockProvider.getState = vi.fn().mockResolvedValue({ mcpEnabled: false })
+				await mcpHub.handleMcpEnabledChange(false)
+			} else {
+				await mcpHub.dispose()
+			}
+
+			await vi.advanceTimersByTimeAsync(60_000)
+			expect(startTransport).toHaveBeenCalledTimes(1)
+			expect(getMcpServerTools(mcpHub)).toEqual([])
+		})
+
+		it("keeps repeated retry failures quiet while leaving one readable error per failure", async () => {
+			const failure = new Error("Docker engine is not available")
+			connectClient.mockRejectedValue(failure)
+			mcpHub = new McpHub(mockProvider as ClineProvider)
+			await mcpHub.waitUntilReady()
+			vi.mocked(vscode.window.showErrorMessage).mockClear()
+			vi.mocked(mockProvider.postMessageToWebview!).mockClear()
+
+			await vi.advanceTimersByTimeAsync(30_000)
+			expect(mcpHub.getServers()[0].errorHistory).toHaveLength(1)
+			expect(mockProvider.postMessageToWebview).toHaveBeenCalledWith(
+				expect.objectContaining({ type: "mcpServers" }),
+			)
+
+			await vi.advanceTimersByTimeAsync(60_000)
+			expect(startTransport).toHaveBeenCalledTimes(4)
+			expect(vscode.window.showErrorMessage).not.toHaveBeenCalled()
+			expect(mcpHub.getServers()[0]).toEqual(
+				expect.objectContaining({ status: "disconnected", error: failure.message }),
+			)
+		})
+
+		it("disconnects servers when MCP is turned off before the setting is stored", async () => {
+			mcpHub = new McpHub(mockProvider as ClineProvider)
+			await mcpHub.waitUntilReady()
+
+			await mcpHub.handleMcpEnabledChange(false)
+			await vi.advanceTimersByTimeAsync(60_000)
+
+			expect(startTransport).toHaveBeenCalledTimes(1)
+			expect(mcpHub.getServers().every((server) => server.status !== "connected")).toBe(true)
+			expect(getMcpServerTools(mcpHub)).toEqual([])
+		})
+
+		it("does not retry a connected server removed while its close event creates a timer", async () => {
+			mcpHub = new McpHub(mockProvider as ClineProvider)
+			await mcpHub.waitUntilReady()
+
+			await mcpHub.updateServerConnections({}, "global")
+			expect(transports[0].close).toHaveBeenCalled()
+			expect((mcpHub as any).reconnectTimers.size).toBe(0)
+			await vi.advanceTimersByTimeAsync(60_000)
+			expect(startTransport).toHaveBeenCalledTimes(1)
+		})
+
+		it("does not retry when the timer fires while a disable is writing its configuration", async () => {
+			connectClient.mockRejectedValueOnce(new Error("Docker engine is not available"))
+			mcpHub = new McpHub(mockProvider as ClineProvider)
+			await mcpHub.waitUntilReady()
+			let releaseWrite!: () => void
+			vi.mocked(safeWriteJson).mockImplementationOnce(
+				() => new Promise<void>((resolve) => (releaseWrite = resolve)),
+			)
+
+			const toggle = mcpHub.toggleServerDisabled("github", true, "global")
+			await vi.advanceTimersByTimeAsync(30_000)
+			expect(startTransport).toHaveBeenCalledTimes(1)
+			releaseWrite()
+			await toggle
+			await vi.advanceTimersByTimeAsync(60_000)
+			expect(startTransport).toHaveBeenCalledTimes(1)
+			expect(mcpHub.getServers()).toEqual([])
+		})
+
+		it("keeps the retry promise resolved when the view update after a retry fails", async () => {
+			connectClient.mockRejectedValueOnce(new Error("Docker engine is not available"))
+			mcpHub = new McpHub(mockProvider as ClineProvider)
+			await mcpHub.waitUntilReady()
+			let releaseStart!: () => void
+			startTransport.mockImplementationOnce(() => new Promise<void>((resolve) => (releaseStart = resolve)))
+			await vi.advanceTimersByTimeAsync(30_000)
+			vi.mocked(fs.readFile).mockRejectedValue(new Error("half-edited settings file"))
+
+			const turnOff = mcpHub.handleMcpEnabledChange(false)
+			releaseStart()
+			await vi.advanceTimersByTimeAsync(200)
+			await expect(turnOff).resolves.toBeUndefined()
+		})
+
+		it("does not let a project-config cleanup race a retry", async () => {
+			connectClient.mockRejectedValueOnce(new Error("Docker engine is not available"))
+			mcpHub = new McpHub(mockProvider as ClineProvider)
+			await mcpHub.waitUntilReady()
+			let releaseStart!: () => void
+			startTransport.mockImplementationOnce(() => new Promise<void>((resolve) => (releaseStart = resolve)))
+			await vi.advanceTimersByTimeAsync(30_000)
+
+			const cleanup = (mcpHub as any).cleanupProjectMcpServers()
+			expect((mcpHub as any).isConnecting).toBe(true)
+			releaseStart()
+			await vi.advanceTimersByTimeAsync(200)
+			await cleanup
+			expect((mcpHub as any).isConnecting).toBe(false)
+			const startsAfterCleanup = startTransport.mock.calls.length
+			await vi.advanceTimersByTimeAsync(60_000)
+			expect(startTransport).toHaveBeenCalledTimes(startsAfterCleanup)
+		})
+
+		describe("requests arriving during an in-flight retry", () => {
+			let releaseStart: () => void
+
+			beforeEach(async () => {
+				connectClient.mockRejectedValueOnce(new Error("Docker engine is not available"))
+				mcpHub = new McpHub(mockProvider as ClineProvider)
+				await mcpHub.waitUntilReady()
+				startTransport.mockImplementationOnce(() => new Promise<void>((resolve) => (releaseStart = resolve)))
+				await vi.advanceTimersByTimeAsync(30_000)
+				expect(startTransport).toHaveBeenCalledTimes(2)
+			})
+
+			it("waits for an in-flight retry during disposal and cancels all future attempts", async () => {
+				const disposal = mcpHub.dispose()
+				releaseStart()
+				await vi.advanceTimersByTimeAsync(200)
+				await disposal
+
+				await vi.advanceTimersByTimeAsync(90_000)
+				expect(startTransport).toHaveBeenCalledTimes(2)
+				expect(mcpHub.connections).toEqual([])
+				expect((mcpHub as any).reconnectTimers.size).toBe(0)
+			})
+
+			it("runs a refresh after the retry instead of dropping it", async () => {
+				const refresh = mcpHub.refreshAllConnections()
+				releaseStart()
+				await vi.advanceTimersByTimeAsync(200)
+				await refresh
+
+				expect(startTransport).toHaveBeenCalledTimes(3)
+				expect(mcpHub.getServers()[0].status).toBe("connected")
+			})
+
+			it("does not revive a server removed during the retry", async () => {
+				connectClient.mockRejectedValueOnce(new Error("Docker engine is not available"))
+				const remove = mcpHub.updateServerConnections({}, "global")
+				releaseStart()
+				await vi.advanceTimersByTimeAsync(200)
+				await remove
+
+				await vi.advanceTimersByTimeAsync(60_000)
+				expect((mcpHub as any).connections).toEqual([])
+				expect(startTransport).toHaveBeenCalledTimes(2)
+			})
+
+			it("does not disturb a configuration replaced during the retry", async () => {
+				connectClient.mockRejectedValueOnce(new Error("Docker engine is not available"))
+				const replacement = { ...serverConfig, args: ["run", "-i", "--rm", "github-mcp-server:v2"] }
+				const replace = mcpHub.updateServerConnections({ github: replacement }, "global")
+				releaseStart()
+				await vi.advanceTimersByTimeAsync(200)
+				await replace
+
+				await vi.advanceTimersByTimeAsync(60_000)
+				expect(startTransport).toHaveBeenCalledTimes(3)
+				expect(mcpHub.getServers()[0].status).toBe("connected")
+				expect(JSON.parse(mcpHub.getServers()[0].config).args).toContain("github-mcp-server:v2")
+			})
+
+			it("leaves a server disabled during the retry disconnected", async () => {
+				vi.mocked(fs.writeFile).mockImplementation(async (_file, data) => {
+					serverConfig = JSON.parse(String(data)).mcpServers.github
+				})
+				const disable = mcpHub.toggleServerDisabled("github", true, "global")
+				releaseStart()
+				await vi.advanceTimersByTimeAsync(200)
+				await disable
+
+				await vi.advanceTimersByTimeAsync(60_000)
+				const [server] = (mcpHub as any).connections.map((connection: McpConnection) => connection.server)
+				expect(server).toEqual(expect.objectContaining({ disabled: true, status: "disconnected" }))
+				expect(getMcpServerTools(mcpHub)).toEqual([])
+			})
+
+			it("runs a restart after the retry", async () => {
+				const restart = mcpHub.restartConnection("github", "global")
+				releaseStart()
+				await vi.advanceTimersByTimeAsync(1_000)
+				await restart
+
+				expect(startTransport).toHaveBeenCalledTimes(3)
+				expect(mcpHub.getServers()[0].status).toBe("connected")
+			})
+
+			it("leaves the server disconnected when MCP is turned off during the retry", async () => {
+				mockProvider.getState = vi.fn().mockResolvedValue({ mcpEnabled: false })
+				const disable = mcpHub.handleMcpEnabledChange(false)
+				releaseStart()
+				await vi.advanceTimersByTimeAsync(200)
+				await disable
+
+				await vi.advanceTimersByTimeAsync(60_000)
+				expect(startTransport).toHaveBeenCalledTimes(2)
+				expect(mcpHub.getServers().every((server) => server.status !== "connected")).toBe(true)
+				expect(getMcpServerTools(mcpHub)).toEqual([])
+			})
+		})
+	})
+
+	describe("McpServerManager.notifyProviders", () => {
+		it("keeps notifying other views when one view rejects the update", async () => {
+			const rejectingProvider = {
+				postMessageToWebview: vi.fn().mockRejectedValue(new Error("webview disposed")),
+			} as any
+			const healthyProvider = { postMessageToWebview: vi.fn().mockResolvedValue(undefined) } as any
+			const providers = (McpServerManager as any).providers as Set<ClineProvider>
+			providers.add(rejectingProvider)
+			providers.add(healthyProvider)
+			try {
+				const message = { type: "mcpServers" as const, mcpServers: [] }
+				expect(McpServerManager.notifyProviders(message)).toBe(true)
+				await Promise.resolve()
+				expect(rejectingProvider.postMessageToWebview).toHaveBeenCalledWith(message)
+				expect(healthyProvider.postMessageToWebview).toHaveBeenCalledWith(message)
+			} finally {
+				McpServerManager.unregisterProvider(rejectingProvider)
+				McpServerManager.unregisterProvider(healthyProvider)
+			}
 		})
 	})
 

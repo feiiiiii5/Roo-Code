@@ -4,7 +4,7 @@ import type { Socket } from "net"
 import type { RooCodeEvents } from "./events.js"
 import type { RooCodeSettings } from "./global-settings.js"
 import type { ProviderSettingsEntry, ProviderSettings } from "./provider-settings.js"
-import type { IpcMessage, IpcServerEvents } from "./ipc.js"
+import type { IpcMessage, IpcServerEvents, TaskAnswer, TaskCommandOutcome, TaskCommandResult } from "./ipc.js"
 
 export type RooCodeAPIEvents = RooCodeEvents
 
@@ -27,11 +27,10 @@ export interface RooCodeAPI extends EventEmitter<RooCodeAPIEvents> {
 		newTab?: boolean
 	}): Promise<string>
 	/**
-	 * Resumes a task with the given ID.
-	 * @param taskId The ID of the task to resume.
-	 * @throws Error if the task is not found in the task history.
+	 * Resumes the named task. A saved task that is not open is reopened in a new
+	 * editor tab and reports `result: { reopened: true }`.
 	 */
-	resumeTask(taskId: string): Promise<void>
+	resumeTask(taskId: string): Promise<TaskCommandOutcome>
 	/**
 	 * Checks if a task with the given ID is in the task history.
 	 * @param taskId The ID of the task to check.
@@ -39,34 +38,27 @@ export interface RooCodeAPI extends EventEmitter<RooCodeAPIEvents> {
 	 */
 	isTaskInHistory(taskId: string): Promise<boolean>
 	/**
-	 * Returns the current task stack.
-	 * @returns An array of task IDs.
+	 * Task-scoped methods below act only on the named task, in any sidebar or
+	 * editor-tab provider of this window. They never throw for routing or
+	 * validation failures; they return `ok: false` with an error code.
 	 */
-	getCurrentTaskStack(): string[]
+	getTaskStack(taskId: string): Promise<TaskCommandOutcome>
+	clearTask(taskId: string): Promise<TaskCommandOutcome>
+	cancelTask(taskId: string): Promise<TaskCommandOutcome>
 	/**
-	 * Clears the current task.
-	 */
-	clearCurrentTask(lastMessage?: string): Promise<void>
-	/**
-	 * Cancels the current task.
-	 */
-	cancelCurrentTask(): Promise<void>
-	/**
-	 * Sends a message to the current task.
-	 * @param message Optional message to send.
+	 * Sends a message to the named task, with the same effect as manual submission.
 	 * @param images Optional array of image data URIs (e.g., "data:image/webp;base64,...").
 	 */
-	sendMessage(message?: string, images?: string[]): Promise<void>
+	sendMessage(taskId: string, text?: string, images?: string[]): Promise<TaskCommandOutcome>
 	/**
-	 * Simulates pressing the primary button in the chat interface.
+	 * Answers the named task's pending question with an explicit meaning.
 	 */
-	pressPrimaryButton(): Promise<void>
+	answerAsk(taskId: string, answer: TaskAnswer, text?: string, images?: string[]): Promise<TaskCommandOutcome>
+	getTaskStatus(taskId: string): Promise<TaskCommandOutcome>
+	isTaskReady(taskId: string): Promise<TaskCommandOutcome>
+	deleteQueuedMessage(taskId: string, messageId: string): Promise<TaskCommandOutcome>
 	/**
-	 * Simulates pressing the secondary button in the chat interface.
-	 */
-	pressSecondaryButton(): Promise<void>
-	/**
-	 * Returns true if the API is ready to use.
+	 * Returns true if the sidebar view has launched. Window-scoped; names no task.
 	 */
 	isReady(): boolean
 	/**
@@ -139,6 +131,7 @@ export interface RooCodeIpcServer extends EventEmitter<IpcServerEvents> {
 	listen(): void
 	broadcast(message: IpcMessage): void
 	send(client: string | Socket, message: IpcMessage): void
+	sendCommandResult(clientId: string, result: TaskCommandResult): void
 	get socketPath(): string
 	get isListening(): boolean
 }

@@ -5,7 +5,7 @@ import * as vscode from "vscode"
 
 import type { RooCodeAPI } from "@roo-code/types"
 
-import { waitFor } from "./utils"
+import { trackCreatedTasks, waitFor } from "./utils"
 
 export async function run() {
 	const extension = vscode.extensions.getExtension<RooCodeAPI>("RooVeterinaryInc.roo-cline")
@@ -25,6 +25,7 @@ export async function run() {
 	await vscode.commands.executeCommand("roo-cline.SidebarProvider.focus")
 	await waitFor(() => api.isReady())
 
+	trackCreatedTasks(api)
 	globalThis.api = api
 
 	const mochaOptions: Mocha.MochaOptions = {

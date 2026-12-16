@@ -4,6 +4,7 @@ import * as crypto from "node:crypto"
 import ipc from "node-ipc"
 
 import {
+	type TaskAnswer,
 	type TaskCommand,
 	type IpcClientEvents,
 	type IpcMessage,
@@ -82,6 +83,9 @@ export class IpcClient extends EventEmitter<IpcClientEvents> {
 				case IpcMessageType.TaskEvent:
 					this.emit(IpcMessageType.TaskEvent, payload.data)
 					break
+				case IpcMessageType.TaskCommandResult:
+					this.emit(IpcMessageType.TaskCommandResult, payload.data)
+					break
 			}
 		}
 	}
@@ -101,17 +105,24 @@ export class IpcClient extends EventEmitter<IpcClientEvents> {
 		this.sendMessage(message)
 	}
 
-	public sendTaskMessage(text?: string, images?: string[]) {
+	public sendTaskMessage(taskId: string, text?: string, images?: string[], requestId?: string) {
 		this.sendCommand({
 			commandName: TaskCommandName.SendMessage,
-			data: { text, images },
+			data: { taskId, requestId, text, images },
 		})
 	}
 
-	public deleteQueuedMessage(messageId: string) {
+	public answerAsk(taskId: string, answer: TaskAnswer, text?: string, images?: string[], requestId?: string) {
+		this.sendCommand({
+			commandName: TaskCommandName.AnswerAsk,
+			data: { taskId, requestId, answer, text, images },
+		})
+	}
+
+	public deleteQueuedMessage(taskId: string, messageId: string, requestId?: string) {
 		this.sendCommand({
 			commandName: TaskCommandName.DeleteQueuedMessage,
-			data: messageId,
+			data: { taskId, requestId, messageId },
 		})
 	}
 
