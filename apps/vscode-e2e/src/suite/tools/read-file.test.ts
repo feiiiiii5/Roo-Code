@@ -6,7 +6,7 @@ import * as vscode from "vscode"
 
 import { RooCodeEventName, type ClineMessage } from "@roo-code/types"
 
-import { waitFor, sleep } from "../utils"
+import { waitFor, sleep, cancelCreatedTasks } from "../utils"
 import { setDefaultSuiteTimeout } from "../test-utils"
 
 suite.skip("Roo Code read_file Tool", function () {
@@ -69,7 +69,7 @@ suite.skip("Roo Code read_file Tool", function () {
 	suiteTeardown(async () => {
 		// Cancel any running tasks before cleanup
 		try {
-			await globalThis.api.cancelCurrentTask()
+			await cancelCreatedTasks(globalThis.api)
 		} catch {
 			// Task might not be running
 		}
@@ -98,7 +98,7 @@ suite.skip("Roo Code read_file Tool", function () {
 	setup(async () => {
 		// Cancel any previous task
 		try {
-			await globalThis.api.cancelCurrentTask()
+			await cancelCreatedTasks(globalThis.api)
 		} catch {
 			// Task might not be running
 		}
@@ -111,7 +111,7 @@ suite.skip("Roo Code read_file Tool", function () {
 	teardown(async () => {
 		// Cancel the current task
 		try {
-			await globalThis.api.cancelCurrentTask()
+			await cancelCreatedTasks(globalThis.api)
 		} catch {
 			// Task might not be running
 		}

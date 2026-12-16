@@ -1,120 +1,83 @@
-import { TaskCommandName, taskCommandSchema } from "../ipc.js"
+import { TaskCommandName, isTaskScopedCommandName, taskCommandResultSchema, taskCommandSchema } from "../ipc.js"
 
 describe("IPC Types", () => {
 	describe("TaskCommandName", () => {
-		it("should include ResumeTask command", () => {
-			expect(TaskCommandName.ResumeTask).toBe("ResumeTask")
-		})
-
-		it("should include DeleteQueuedMessage command", () => {
-			expect(TaskCommandName.DeleteQueuedMessage).toBe("DeleteQueuedMessage")
-		})
-
-		it("should have all expected task commands", () => {
-			const expectedCommands = [
-				"StartNewTask",
+		it("lists task-scoped commands and keeps window-scoped ones without a task id", () => {
+			const scoped = [
 				"CancelTask",
-				"CloseTask",
 				"ResumeTask",
 				"SendMessage",
 				"DeleteQueuedMessage",
+				"AnswerAsk",
+				"ClearTask",
+				"GetTaskStatus",
+				"GetTaskStack",
+				"IsTaskReady",
 			]
-			const actualCommands = Object.values(TaskCommandName)
+			const windowScoped = ["StartNewTask", "CloseTask", "GetCommands", "GetModes", "GetModels"]
 
-			expectedCommands.forEach((command) => {
-				expect(actualCommands).toContain(command)
-			})
-		})
-
-		describe("Error Handling", () => {
-			it("should handle ResumeTask command gracefully when task not found", () => {
-				// This test verifies the schema validation - the actual error handling
-				// for invalid task IDs is tested at the API level, not the schema level
-				const resumeTaskCommand = {
-					commandName: TaskCommandName.ResumeTask,
-					data: "non-existent-task-id",
-				}
-
-				const result = taskCommandSchema.safeParse(resumeTaskCommand)
-				expect(result.success).toBe(true)
-
-				if (result.success && result.data.commandName === TaskCommandName.ResumeTask) {
-					expect(result.data.commandName).toBe("ResumeTask")
-					expect(result.data.data).toBe("non-existent-task-id")
-				}
-			})
+			scoped.forEach((name) => expect(isTaskScopedCommandName(name)).toBe(true))
+			windowScoped.forEach((name) => expect(isTaskScopedCommandName(name)).toBe(false))
 		})
 	})
 
 	describe("taskCommandSchema", () => {
-		it("should validate ResumeTask command with taskId", () => {
-			const resumeTaskCommand = {
+		it("accepts ResumeTask with an object payload", () => {
+			const result = taskCommandSchema.safeParse({
 				commandName: TaskCommandName.ResumeTask,
-				data: "task-123",
-			}
+				data: { taskId: "task-123", requestId: "r1" },
+			})
 
-			const result = taskCommandSchema.safeParse(resumeTaskCommand)
 			expect(result.success).toBe(true)
-
-			if (result.success && result.data.commandName === TaskCommandName.ResumeTask) {
-				expect(result.data.commandName).toBe("ResumeTask")
-				expect(result.data.data).toBe("task-123")
-			}
 		})
 
-		it("should reject ResumeTask command with invalid data", () => {
-			const invalidCommand = {
-				commandName: TaskCommandName.ResumeTask,
-				data: 123, // Should be string
-			}
-
-			const result = taskCommandSchema.safeParse(invalidCommand)
-			expect(result.success).toBe(false)
+		it.each([
+			[TaskCommandName.ResumeTask, "task-123"],
+			[TaskCommandName.CancelTask, undefined],
+			[TaskCommandName.SendMessage, { text: "hi" }],
+			[TaskCommandName.DeleteQueuedMessage, "msg-abc-123"],
+			[TaskCommandName.ClearTask, { taskId: "" }],
+		])("rejects the legacy or id-less %s shape", (commandName, data) => {
+			expect(taskCommandSchema.safeParse({ commandName, data }).success).toBe(false)
 		})
 
-		it("should reject ResumeTask command without data", () => {
-			const invalidCommand = {
-				commandName: TaskCommandName.ResumeTask,
-				// Missing data field
-			}
-
-			const result = taskCommandSchema.safeParse(invalidCommand)
-			expect(result.success).toBe(false)
+		it("validates DeleteQueuedMessage with taskId and messageId", () => {
+			expect(
+				taskCommandSchema.safeParse({
+					commandName: TaskCommandName.DeleteQueuedMessage,
+					data: { taskId: "t", messageId: "m" },
+				}).success,
+			).toBe(true)
 		})
 
-		it("should validate DeleteQueuedMessage command with messageId", () => {
-			const command = {
-				commandName: TaskCommandName.DeleteQueuedMessage,
-				data: "msg-abc-123",
-			}
+		it("validates AnswerAsk meanings", () => {
+			const parse = (answer: string) =>
+				taskCommandSchema.safeParse({ commandName: TaskCommandName.AnswerAsk, data: { taskId: "t", answer } })
 
-			const result = taskCommandSchema.safeParse(command)
-			expect(result.success).toBe(true)
-
-			if (result.success && result.data.commandName === TaskCommandName.DeleteQueuedMessage) {
-				expect(result.data.commandName).toBe("DeleteQueuedMessage")
-				expect(result.data.data).toBe("msg-abc-123")
-			}
+			expect(parse("approve").success).toBe(true)
+			expect(parse("terminalAbort").success).toBe(true)
+			expect(parse("declineRetry").success).toBe(false)
+			expect(parse("newTask").success).toBe(false)
 		})
+	})
 
-		it("should reject DeleteQueuedMessage command with invalid data", () => {
-			const invalidCommand = {
-				commandName: TaskCommandName.DeleteQueuedMessage,
-				data: 123, // Should be string
-			}
-
-			const result = taskCommandSchema.safeParse(invalidCommand)
-			expect(result.success).toBe(false)
-		})
-
-		it("should reject DeleteQueuedMessage command without data", () => {
-			const invalidCommand = {
-				commandName: TaskCommandName.DeleteQueuedMessage,
-				// Missing data field
-			}
-
-			const result = taskCommandSchema.safeParse(invalidCommand)
-			expect(result.success).toBe(false)
+	describe("taskCommandResultSchema", () => {
+		it("accepts success and failure replies", () => {
+			expect(
+				taskCommandResultSchema.safeParse({
+					commandName: "GetTaskStatus",
+					taskId: "t",
+					ok: true,
+					result: { status: "idle" },
+				}).success,
+			).toBe(true)
+			expect(
+				taskCommandResultSchema.safeParse({
+					commandName: "SendMessage",
+					ok: false,
+					error: { code: "TaskIdRequired", message: "required" },
+				}).success,
+			).toBe(true)
 		})
 	})
 })

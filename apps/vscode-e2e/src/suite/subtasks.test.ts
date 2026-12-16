@@ -40,7 +40,7 @@ suite.skip("Roo Code Subtasks", () => {
 		api.on(RooCodeEventName.TaskSpawned, (_, childTaskId) => (spawnedTaskId = childTaskId))
 		await waitFor(() => !!spawnedTaskId)
 		await sleep(1_000) // Give the task a chance to start and populate the history.
-		await api.cancelCurrentTask()
+		await api.cancelTask(spawnedTaskId!)
 
 		// Wait a bit to ensure any task resumption would have happened.
 		await sleep(2_000)
@@ -68,7 +68,7 @@ suite.skip("Roo Code Subtasks", () => {
 		)
 
 		// Clean up - cancel all tasks.
-		await api.clearCurrentTask()
+		await api.clearTask(anotherTaskId)
 		await waitUntilCompleted({ api, taskId: parentTaskId })
 	})
 })

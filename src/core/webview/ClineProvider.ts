@@ -124,6 +124,7 @@ export class ClineProvider
 	public static readonly sideBarId = `${Package.name}.SidebarProvider`
 	public static readonly tabPanelId = `${Package.name}.TabPanelProvider`
 	private static activeInstances: Set<ClineProvider> = new Set()
+	private static providerCreatedListeners: Set<(provider: ClineProvider) => void> = new Set()
 	private disposables: vscode.Disposable[] = []
 	private webviewDisposables: vscode.Disposable[] = []
 	private view?: vscode.WebviewView | vscode.WebviewPanel
@@ -283,6 +284,29 @@ export class ClineProvider
 				() => instance.off(RooCodeEventName.TaskTokenUsageUpdated, onTaskTokenUsageUpdated),
 			])
 		}
+
+		// Last, so listeners see a fully constructed provider.
+		for (const listener of ClineProvider.providerCreatedListeners) {
+			try {
+				listener(this)
+			} catch (error) {
+				this.log(`[ClineProvider] provider-created listener failed: ${error}`)
+			}
+		}
+	}
+
+	public static getActiveInstances(): readonly ClineProvider[] {
+		return Array.from(this.activeInstances)
+	}
+
+	/** Returns an unsubscribe function. */
+	public static onProviderCreated(listener: (provider: ClineProvider) => void): () => void {
+		this.providerCreatedListeners.add(listener)
+		return () => this.providerCreatedListeners.delete(listener)
+	}
+
+	public get isDisposed(): boolean {
+		return this._disposed
 	}
 
 	/**
@@ -1716,7 +1740,7 @@ export class ClineProvider
 
 	// Task history
 
-	private getTaskHistoryItem(id: string): HistoryItem | undefined {
+	public getTaskHistoryItem(id: string): HistoryItem | undefined {
 		const historyItem = this.taskHistoryStore.get(id)
 
 		// Once initialization and migration succeed, the file-backed store is authoritative.

@@ -62,3 +62,27 @@ export const waitUntilCompleted = async ({ api, taskId, ...options }: WaitUntilC
 }
 
 export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+const createdTaskIds = new WeakMap<RooCodeAPI, Set<string>>()
+
+/** Starts recording task ids from TaskCreated events, since cancel and clear must name a task. */
+export const trackCreatedTasks = (api: RooCodeAPI) => {
+	if (createdTaskIds.has(api)) {
+		return
+	}
+
+	const ids = new Set<string>()
+	createdTaskIds.set(api, ids)
+	api.on(RooCodeEventName.TaskCreated, (taskId) => ids.add(taskId))
+}
+
+/** Cancels every recorded task by id, then forgets them; closed ids return a failure outcome. */
+export const cancelCreatedTasks = async (api: RooCodeAPI) => {
+	const ids = createdTaskIds.get(api)
+
+	for (const taskId of ids ?? []) {
+		await api.cancelTask(taskId)
+	}
+
+	ids?.clear()
+}

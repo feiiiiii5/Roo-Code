@@ -4,17 +4,19 @@ import * as path from "path"
 import * as os from "os"
 
 import * as vscode from "vscode"
-import pWaitFor from "p-wait-for"
-
 import {
 	type RooCodeAPI,
 	type RooCodeSettings,
 	type RooCodeEvents,
 	type ProviderSettings,
 	type ProviderSettingsEntry,
+	type TaskAnswer,
+	type TaskCommand,
+	type TaskCommandOutcome,
 	type TaskEvent,
 	type CreateTaskOptions,
 	RooCodeEventName,
+	TaskCommandErrorCode,
 	TaskCommandName,
 	isSecretStateKey,
 	IpcOrigin,
@@ -28,6 +30,11 @@ import { ClineProvider } from "../core/webview/ClineProvider"
 import { openClineInNewTab } from "../activate/registerCommands"
 import { getCommands } from "../services/command/commands"
 import { getModels } from "../api/providers/fetchers/modelCache"
+import { resolveIncomingImages } from "../core/webview/resolveIncomingImages"
+
+import { TaskRouter, type RouteTarget } from "./task-control/TaskRouter"
+import { AnswerDispatcher } from "./task-control/AnswerDispatcher"
+import { fail, isValidTaskId, taskIdRequired } from "./task-control/outcome"
 
 export class API extends EventEmitter<RooCodeEvents> implements RooCodeAPI {
 	private readonly outputChannel: vscode.OutputChannel
@@ -36,6 +43,9 @@ export class API extends EventEmitter<RooCodeEvents> implements RooCodeAPI {
 	private readonly ipc?: IpcServer
 	private readonly log: (...args: unknown[]) => void
 	private logfile?: string
+	private readonly router: TaskRouter
+	private readonly dispatcher: AnswerDispatcher
+	private readonly listenedProviders = new WeakSet<ClineProvider>()
 
 	constructor(
 		outputChannel: vscode.OutputChannel,
@@ -60,7 +70,19 @@ export class API extends EventEmitter<RooCodeEvents> implements RooCodeAPI {
 			this.log = () => {}
 		}
 
-		this.registerListeners(this.sidebarProvider)
+		this.router = new TaskRouter({
+			getProviders: () => ClineProvider.getActiveInstances(),
+			openTab: () => openClineInNewTab({ context: this.context, outputChannel: this.outputChannel }),
+		})
+		this.dispatcher = new AnswerDispatcher(this.router, ({ task, provider }, payload) =>
+			resolveIncomingImages(provider, payload, task),
+		)
+
+		// The sidebar exists before the API; user-opened tabs arrive via the hook.
+		for (const existing of ClineProvider.getActiveInstances()) {
+			this.registerListeners(existing)
+		}
+		ClineProvider.onProviderCreated((created) => this.registerListeners(created))
 
 		if (socketPath) {
 			const ipc = (this.ipc = new IpcServer(socketPath, this.log))
@@ -77,6 +99,33 @@ export class API extends EventEmitter<RooCodeEvents> implements RooCodeAPI {
 					})
 				}
 
+				const data = "data" in command ? (command.data as { requestId?: string; taskId?: unknown }) : undefined
+				let taskOutcome: TaskCommandOutcome | undefined
+
+				try {
+					taskOutcome = await this.handleTaskScopedCommand(command)
+				} catch (error) {
+					// Reply even when the handler throws.
+					const message = error instanceof Error ? error.message : String(error)
+					const taskId = typeof data?.taskId === "string" ? data.taskId : ""
+					taskOutcome = fail(
+						taskId,
+						TaskCommandErrorCode.TaskUnavailable,
+						`${command.commandName} failed: ${message}`,
+					)
+				}
+
+				if (taskOutcome) {
+					const code = taskOutcome.ok ? "ok" : taskOutcome.error.code
+					this.log(`[API] ${command.commandName} task=${String(data?.taskId)} -> ${code}`)
+					ipc.sendCommandResult(clientId, {
+						requestId: data?.requestId,
+						commandName: command.commandName,
+						...taskOutcome,
+					})
+					return
+				}
+
 				switch (command.commandName) {
 					case TaskCommandName.StartNewTask:
 						this.log(
@@ -84,29 +133,10 @@ export class API extends EventEmitter<RooCodeEvents> implements RooCodeAPI {
 						)
 						await this.startNewTask(command.data)
 						break
-					case TaskCommandName.CancelTask:
-						this.log(`[API] CancelTask`)
-						await this.cancelCurrentTask()
-						break
 					case TaskCommandName.CloseTask:
 						this.log(`[API] CloseTask`)
 						await vscode.commands.executeCommand("workbench.action.files.saveFiles")
 						await vscode.commands.executeCommand("workbench.action.closeWindow")
-						break
-					case TaskCommandName.ResumeTask:
-						this.log(`[API] ResumeTask -> ${command.data}`)
-						try {
-							await this.resumeTask(command.data)
-						} catch (error) {
-							const errorMessage = error instanceof Error ? error.message : String(error)
-							this.log(`[API] ResumeTask failed for taskId ${command.data}: ${errorMessage}`)
-							// Don't rethrow - we want to prevent IPC server crashes.
-							// The error is logged for debugging purposes.
-						}
-						break
-					case TaskCommandName.SendMessage:
-						this.log(`[API] SendMessage -> ${command.data.text}`)
-						await this.sendMessage(command.data.text, command.data.images)
 						break
 					case TaskCommandName.GetCommands:
 						try {
@@ -149,17 +179,63 @@ export class API extends EventEmitter<RooCodeEvents> implements RooCodeAPI {
 						}
 
 						break
-					case TaskCommandName.DeleteQueuedMessage:
-						this.log(`[API] DeleteQueuedMessage -> ${command.data}`)
-						try {
-							this.deleteQueuedMessage(command.data)
-						} catch (error) {
-							const errorMessage = error instanceof Error ? error.message : String(error)
-							this.log(`[API] DeleteQueuedMessage failed for messageId ${command.data}: ${errorMessage}`)
-						}
-						break
 				}
 			})
+		}
+	}
+
+	/** Returns the outcome for a task-scoped command, or undefined for a window-scoped one. */
+	private async handleTaskScopedCommand(command: TaskCommand): Promise<TaskCommandOutcome | undefined> {
+		switch (command.commandName) {
+			case TaskCommandName.CancelTask:
+				return this.cancelTask(command.data.taskId)
+			case TaskCommandName.ResumeTask:
+				return this.resumeTask(command.data.taskId)
+			case TaskCommandName.SendMessage:
+				return this.sendMessage(command.data.taskId, command.data.text, command.data.images)
+			case TaskCommandName.DeleteQueuedMessage:
+				return this.deleteQueuedMessage(command.data.taskId, command.data.messageId)
+			case TaskCommandName.AnswerAsk:
+				return this.answerAsk(command.data.taskId, command.data.answer, command.data.text, command.data.images)
+			case TaskCommandName.ClearTask:
+				return this.clearTask(command.data.taskId)
+			case TaskCommandName.GetTaskStatus:
+				return this.getTaskStatus(command.data.taskId)
+			case TaskCommandName.GetTaskStack:
+				return this.getTaskStack(command.data.taskId)
+			case TaskCommandName.IsTaskReady:
+				return this.isTaskReady(command.data.taskId)
+			default:
+				return undefined
+		}
+	}
+
+	private async withTarget(
+		intent: string,
+		taskId: unknown,
+		action: (target: RouteTarget) => TaskCommandOutcome | Promise<TaskCommandOutcome>,
+	): Promise<TaskCommandOutcome> {
+		if (!isValidTaskId(taskId)) {
+			return taskIdRequired(intent)
+		}
+
+		const route = this.router.resolve(taskId)
+		return route.ok ? this.runOn(intent, route.target, action) : route.outcome
+	}
+
+	private async runOn(
+		intent: string,
+		target: RouteTarget,
+		action: (target: RouteTarget) => TaskCommandOutcome | Promise<TaskCommandOutcome>,
+	): Promise<TaskCommandOutcome> {
+		const taskId = target.task.taskId
+
+		try {
+			return await action(target)
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error)
+			this.log(`[API] ${intent} failed for task ${taskId}: ${message}`)
+			return fail(taskId, TaskCommandErrorCode.TaskUnavailable, `${intent} failed: ${message}`)
 		}
 	}
 
@@ -190,7 +266,6 @@ export class API extends EventEmitter<RooCodeEvents> implements RooCodeAPI {
 			await vscode.commands.executeCommand("workbench.action.closeAllEditors")
 
 			provider = await openClineInNewTab({ context: this.context, outputChannel: this.outputChannel })
-			this.registerListeners(provider)
 		} else {
 			await vscode.commands.executeCommand(`${Package.name}.SidebarProvider.focus`)
 
@@ -215,102 +290,86 @@ export class API extends EventEmitter<RooCodeEvents> implements RooCodeAPI {
 		return task.taskId
 	}
 
-	public async resumeTask(taskId: string): Promise<void> {
-		await vscode.commands.executeCommand(`${Package.name}.SidebarProvider.focus`)
-		await this.waitForWebviewLaunch(5_000)
+	public async resumeTask(taskId: string): Promise<TaskCommandOutcome> {
+		if (!isValidTaskId(taskId)) {
+			return taskIdRequired("ResumeTask")
+		}
 
-		const { historyItem } = await this.sidebarProvider.getTaskWithId(taskId)
-		await this.sidebarProvider.createTaskWithHistoryItem(historyItem)
+		if (this.router.isReopening(taskId)) {
+			return this.router.reopen(taskId)
+		}
 
-		if (this.sidebarProvider.viewLaunched) {
-			await this.sidebarProvider.postMessageToWebview({ type: "action", action: "chatButtonClicked" })
-		} else {
-			this.log(
-				`[API#resumeTask] webview not launched after resume for task ${taskId}; continuing in headless mode`,
-			)
+		const route = this.router.resolve(taskId)
+
+		if (route.ok) {
+			return this.runOn("ResumeTask", route.target, (target) => this.dispatcher.resumeLive(target))
+		}
+
+		if (route.outcome.ok === false && route.outcome.error.code !== TaskCommandErrorCode.TaskNotFound) {
+			return route.outcome
+		}
+
+		try {
+			return await this.router.reopen(taskId)
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error)
+			return fail(taskId, TaskCommandErrorCode.TaskUnavailable, `ResumeTask failed: ${message}`)
 		}
 	}
 
 	public async isTaskInHistory(taskId: string): Promise<boolean> {
-		try {
-			await this.sidebarProvider.getTaskWithId(taskId)
-			return true
-		} catch {
+		if (!isValidTaskId(taskId)) {
 			return false
 		}
+
+		return this.router.findHistoryItem(taskId) !== undefined
 	}
 
-	public getCurrentTaskStack() {
-		return this.sidebarProvider.getCurrentTaskStack()
+	public getTaskStack(taskId: string) {
+		return this.withTarget("GetTaskStack", taskId, (target) => this.dispatcher.stack(target))
 	}
 
-	public async clearCurrentTask(_lastMessage?: string) {
-		// Legacy finishSubTask removed; clear current by closing active task instance.
-		await this.sidebarProvider.removeClineFromStack()
-		await this.sidebarProvider.postStateToWebview()
+	public clearTask(taskId: string) {
+		return this.withTarget("ClearTask", taskId, (target) => this.dispatcher.clear(target))
 	}
 
-	public async cancelCurrentTask() {
-		await this.sidebarProvider.cancelTask()
+	public cancelTask(taskId: string) {
+		return this.withTarget("CancelTask", taskId, (target) => this.dispatcher.cancel(target))
 	}
 
-	public async sendMessage(text?: string, images?: string[]) {
-		const currentTask = this.sidebarProvider.getCurrentTask()
-
-		// In headless/sandbox flows the webview may not be launched, so routing
-		// through invoke=sendMessage drops the message. Deliver directly to the
-		// task ask-response channel instead.
-		if (!this.sidebarProvider.viewLaunched) {
-			if (!currentTask) {
-				this.log("[API#sendMessage] no current task in headless mode; message dropped")
-				return
-			}
-
-			await currentTask.submitUserMessage(text ?? "", images)
-			return
-		}
-
-		await this.sidebarProvider.postMessageToWebview({ type: "invoke", invoke: "sendMessage", text, images })
+	public sendMessage(taskId: string, text?: string, images?: string[]) {
+		return this.withTarget("SendMessage", taskId, (target) => this.dispatcher.sendMessage(target, text, images))
 	}
 
-	public deleteQueuedMessage(messageId: string) {
-		const currentTask = this.sidebarProvider.getCurrentTask()
-
-		if (!currentTask) {
-			this.log(`[API#deleteQueuedMessage] no current task; ignoring delete for messageId ${messageId}`)
-			return
-		}
-
-		currentTask.messageQueueService.removeMessage(messageId)
+	public answerAsk(taskId: string, answer: TaskAnswer, text?: string, images?: string[]) {
+		return this.withTarget("AnswerAsk", taskId, (target) => this.dispatcher.answer(target, answer, text, images))
 	}
 
-	public async pressPrimaryButton() {
-		await this.sidebarProvider.postMessageToWebview({ type: "invoke", invoke: "primaryButtonClick" })
+	public getTaskStatus(taskId: string) {
+		return this.withTarget("GetTaskStatus", taskId, (target) => this.dispatcher.status(target))
 	}
 
-	public async pressSecondaryButton() {
-		await this.sidebarProvider.postMessageToWebview({ type: "invoke", invoke: "secondaryButtonClick" })
+	public isTaskReady(taskId: string) {
+		return this.withTarget("IsTaskReady", taskId, (target) => this.dispatcher.ready(target))
+	}
+
+	public deleteQueuedMessage(taskId: string, messageId: string) {
+		return this.withTarget("DeleteQueuedMessage", taskId, (target) =>
+			this.dispatcher.deleteQueuedMessage(target, messageId),
+		)
 	}
 
 	public isReady() {
 		return this.sidebarProvider.viewLaunched
 	}
 
-	private async waitForWebviewLaunch(timeoutMs: number): Promise<boolean> {
-		try {
-			await pWaitFor(() => this.sidebarProvider.viewLaunched, {
-				timeout: timeoutMs,
-				interval: 50,
-			})
-
-			return true
-		} catch {
-			this.log(`[API#waitForWebviewLaunch] webview did not launch within ${timeoutMs}ms`)
-			return false
-		}
-	}
-
 	private registerListeners(provider: ClineProvider) {
+		if (this.listenedProviders.has(provider)) {
+			return
+		}
+
+		this.listenedProviders.add(provider)
+
 		provider.on(RooCodeEventName.TaskCreated, (task) => {
 			// Task Lifecycle
 

@@ -22,21 +22,21 @@ if (!api) {
 	throw new Error("API is not available")
 }
 
-// Start a new task with an initial message.
-await api.startNewTask("Hello, Roo Code API! Let's make a new project...")
+// Start a task with a message; keep its id for controls.
+const taskId = await api.startNewTask({ text: "Hello, Roo Code API! Let's make a new project..." })
 
-// Start a new task with an initial message and images.
-await api.startNewTask("Use this design language", ["data:image/webp;base64,..."])
+await api.sendMessage(taskId, "Can you fix the @problems?")
 
-// Send a message to the current task.
-await api.sendMessage("Can you fix the @problems?")
+// Answer the pending question, e.g. approve or deny tool use.
+const result = await api.answerAsk(taskId, "approve")
 
-// Simulate pressing the primary button in the chat interface (e.g. 'Save' or 'Proceed While Running').
-await api.pressPrimaryButton()
-
-// Simulate pressing the secondary button in the chat interface (e.g. 'Reject').
-await api.pressSecondaryButton()
+if (!result.ok) {
+	console.log(result.error.code, result.error.message)
+}
 ```
+
+Task controls require a task id and return outcomes instead of throwing.
+`pressPrimaryButton()` and `pressSecondaryButton()` were removed; use `answerAsk()`.
 
 **NOTE:** To ensure that the `RooVeterinaryInc.roo-cline` extension is activated before your extension, add it to the `extensionDependencies` in your `package.json`:
 
