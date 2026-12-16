@@ -1,156 +1,117 @@
-import { describe, it, expect, vi, beforeEach } from "vitest"
 import * as vscode from "vscode"
+
+import { TaskCommandErrorCode } from "@roo-code/types"
 
 import { API } from "../api"
 import { ClineProvider } from "../../core/webview/ClineProvider"
-import { TaskCommandName } from "@roo-code/types"
 
 vi.mock("vscode")
 vi.mock("../../core/webview/ClineProvider")
+vi.mock("../../core/webview/resolveIncomingImages", () => ({
+	resolveIncomingImages: vi.fn(async (_provider: unknown, payload: { text?: string; images?: string[] }) => ({
+		text: payload.text ?? "",
+		images: payload.images ?? [],
+	})),
+}))
 
-describe("API - SendMessage Command", () => {
-	let api: API
-	let mockOutputChannel: vscode.OutputChannel
-	let mockProvider: ClineProvider
-	let mockPostMessageToWebview: ReturnType<typeof vi.fn>
-	let mockLog: ReturnType<typeof vi.fn>
+function makeTask(taskId: string, pendingAsk?: string) {
+	return {
+		taskId,
+		pendingAsk,
+		abort: false,
+		abandoned: false,
+		clineMessages: [],
+		handleWebviewAskResponse: vi.fn(),
+		messageQueueService: {
+			isEmpty: vi.fn().mockReturnValue(true),
+			addMessage: vi.fn().mockReturnValue({ id: "q1" }),
+		},
+	}
+}
 
-	beforeEach(() => {
-		// Setup mocks
-		mockOutputChannel = {
-			appendLine: vi.fn(),
-		} as unknown as vscode.OutputChannel
+function makeProvider(task?: ReturnType<typeof makeTask>) {
+	return {
+		context: {} as vscode.ExtensionContext,
+		isDisposed: false,
+		on: vi.fn(),
+		postMessageToWebview: vi.fn(),
+		getCurrentTask: vi.fn().mockReturnValue(task),
+		getTaskHistoryItem: vi.fn().mockReturnValue(undefined),
+		taskHistoryStore: { getAll: () => [] },
+		viewLaunched: true,
+	} as unknown as ClineProvider
+}
 
-		mockPostMessageToWebview = vi.fn().mockResolvedValue(undefined)
+describe("API.sendMessage", () => {
+	const outputChannel = { appendLine: vi.fn() } as unknown as vscode.OutputChannel
 
-		mockProvider = {
-			context: {} as vscode.ExtensionContext,
-			postMessageToWebview: mockPostMessageToWebview,
-			on: vi.fn(),
-			getCurrentTaskStack: vi.fn().mockReturnValue([]),
-			getCurrentTask: vi.fn().mockReturnValue(undefined),
-			viewLaunched: true,
-		} as unknown as ClineProvider
+	function setup(providers: ClineProvider[]) {
+		vi.mocked(ClineProvider.getActiveInstances).mockReturnValue(providers)
+		vi.mocked(ClineProvider.onProviderCreated).mockReturnValue(() => {})
+		return new API(outputChannel, providers[0])
+	}
 
-		mockLog = vi.fn()
+	it("delivers to the named editor-tab task, not the sidebar task", async () => {
+		const sidebarTask = makeTask("sidebar", "followup")
+		const tabTask = makeTask("tab", "followup")
+		const api = setup([makeProvider(sidebarTask), makeProvider(tabTask)])
 
-		// Create API instance with logging enabled for testing
-		api = new API(mockOutputChannel, mockProvider, undefined, true)
-		// Override the log method to use our mock
-		;(api as any).log = mockLog
+		const outcome = await api.sendMessage("tab", "  hello  ")
+
+		expect(outcome).toEqual({ taskId: "tab", ok: true })
+		expect(tabTask.handleWebviewAskResponse).toHaveBeenCalledWith("messageResponse", "hello", undefined)
+		expect(sidebarTask.handleWebviewAskResponse).not.toHaveBeenCalled()
 	})
 
-	it("should handle SendMessage command with text only", async () => {
-		// Arrange
-		const messageText = "Hello, this is a test message"
+	it("never posts to a webview", async () => {
+		const sidebar = makeProvider(makeTask("t1", "followup"))
+		const api = setup([sidebar])
 
-		// Act
-		await api.sendMessage(messageText)
+		await api.sendMessage("t1", "hi")
 
-		// Assert
-		expect(mockPostMessageToWebview).toHaveBeenCalledWith({
-			type: "invoke",
-			invoke: "sendMessage",
-			text: messageText,
-			images: undefined,
+		expect(sidebar.postMessageToWebview).not.toHaveBeenCalled()
+	})
+
+	it.each([undefined, ""])("rejects a missing task id (%s) without touching any task", async (taskId) => {
+		const task = makeTask("only", "followup")
+		const api = setup([makeProvider(task)])
+
+		const outcome = await api.sendMessage(taskId as unknown as string, "hi")
+
+		expect(outcome).toMatchObject({ ok: false, error: { code: TaskCommandErrorCode.TaskIdRequired } })
+		expect(task.handleWebviewAskResponse).not.toHaveBeenCalled()
+		expect(task.messageQueueService.addMessage).not.toHaveBeenCalled()
+	})
+
+	it("reports TaskNotFound for an unknown id and leaves the sidebar task unchanged", async () => {
+		const task = makeTask("sidebar", "followup")
+		const api = setup([makeProvider(task)])
+
+		const outcome = await api.sendMessage("missing", "hi")
+
+		expect(outcome).toMatchObject({
+			ok: false,
+			taskId: "missing",
+			error: { code: TaskCommandErrorCode.TaskNotFound },
+		})
+		expect(task.handleWebviewAskResponse).not.toHaveBeenCalled()
+	})
+
+	it("rejects empty content as InvalidInput", async () => {
+		const api = setup([makeProvider(makeTask("t1", "followup"))])
+
+		expect(await api.sendMessage("t1", "   ")).toMatchObject({
+			ok: false,
+			error: { code: TaskCommandErrorCode.InvalidInput },
 		})
 	})
 
-	it("should handle SendMessage command with text and images", async () => {
-		// Arrange
-		const messageText = "Analyze this image"
-		const images = [
-			"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
-		]
+	it("queues while the task is running", async () => {
+		const task = makeTask("t1")
+		const api = setup([makeProvider(task)])
 
-		// Act
-		await api.sendMessage(messageText, images)
-
-		// Assert
-		expect(mockPostMessageToWebview).toHaveBeenCalledWith({
-			type: "invoke",
-			invoke: "sendMessage",
-			text: messageText,
-			images,
-		})
-	})
-
-	it("should handle SendMessage command with images only", async () => {
-		// Arrange
-		const images = [
-			"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
-		]
-
-		// Act
-		await api.sendMessage(undefined, images)
-
-		// Assert
-		expect(mockPostMessageToWebview).toHaveBeenCalledWith({
-			type: "invoke",
-			invoke: "sendMessage",
-			text: undefined,
-			images,
-		})
-	})
-
-	it("should handle SendMessage command with empty parameters", async () => {
-		// Act
-		await api.sendMessage()
-
-		// Assert
-		expect(mockPostMessageToWebview).toHaveBeenCalledWith({
-			type: "invoke",
-			invoke: "sendMessage",
-			text: undefined,
-			images: undefined,
-		})
-	})
-
-	it("should log SendMessage command when processed via IPC", async () => {
-		// This test verifies the logging behavior when the command comes through IPC
-		// We need to simulate the IPC handler directly since we can't easily test the full IPC flow
-
-		const messageText = "Test message from IPC"
-		const commandData = {
-			text: messageText,
-			images: undefined,
-		}
-
-		// Simulate the IPC command handler calling sendMessage
-		mockLog(`[API] SendMessage -> ${commandData.text}`)
-		await api.sendMessage(commandData.text, commandData.images)
-
-		// Assert that logging occurred
-		expect(mockLog).toHaveBeenCalledWith(`[API] SendMessage -> ${messageText}`)
-
-		// Assert that the message was sent
-		expect(mockPostMessageToWebview).toHaveBeenCalledWith({
-			type: "invoke",
-			invoke: "sendMessage",
-			text: messageText,
-			images: undefined,
-		})
-	})
-
-	it("should handle SendMessage with multiple images", async () => {
-		// Arrange
-		const messageText = "Compare these images"
-		const images = [
-			"data:image/png;base64,image1data",
-			"data:image/png;base64,image2data",
-			"data:image/png;base64,image3data",
-		]
-
-		// Act
-		await api.sendMessage(messageText, images)
-
-		// Assert
-		expect(mockPostMessageToWebview).toHaveBeenCalledWith({
-			type: "invoke",
-			invoke: "sendMessage",
-			text: messageText,
-			images,
-		})
-		expect(mockPostMessageToWebview).toHaveBeenCalledTimes(1)
+		expect(await api.sendMessage("t1", "later")).toEqual({ taskId: "t1", ok: true })
+		expect(task.messageQueueService.addMessage).toHaveBeenCalledWith("later", undefined)
+		expect(task.handleWebviewAskResponse).not.toHaveBeenCalled()
 	})
 })

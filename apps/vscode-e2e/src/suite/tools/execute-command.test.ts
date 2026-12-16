@@ -5,7 +5,7 @@ import * as vscode from "vscode"
 
 import { RooCodeEventName, type ClineMessage } from "@roo-code/types"
 
-import { waitFor, sleep, waitUntilCompleted } from "../utils"
+import { waitFor, sleep, waitUntilCompleted, cancelCreatedTasks } from "../utils"
 import { setDefaultSuiteTimeout } from "../test-utils"
 
 suite.skip("Roo Code execute_command Tool", function () {
@@ -61,7 +61,7 @@ suite.skip("Roo Code execute_command Tool", function () {
 	suiteTeardown(async () => {
 		// Cancel any running tasks before cleanup
 		try {
-			await globalThis.api.cancelCurrentTask()
+			await cancelCreatedTasks(globalThis.api)
 		} catch {
 			// Task might not be running
 		}
@@ -90,7 +90,7 @@ suite.skip("Roo Code execute_command Tool", function () {
 	setup(async () => {
 		// Cancel any previous task
 		try {
-			await globalThis.api.cancelCurrentTask()
+			await cancelCreatedTasks(globalThis.api)
 		} catch {
 			// Task might not be running
 		}
@@ -103,7 +103,7 @@ suite.skip("Roo Code execute_command Tool", function () {
 	teardown(async () => {
 		// Cancel the current task
 		try {
-			await globalThis.api.cancelCurrentTask()
+			await cancelCreatedTasks(globalThis.api)
 		} catch {
 			// Task might not be running
 		}
