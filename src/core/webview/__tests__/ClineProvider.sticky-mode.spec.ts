@@ -431,8 +431,9 @@ describe("ClineProvider - Sticky Mode", () => {
 			// Initialize task with history item
 			await provider.createTaskWithHistoryItem(historyItem)
 
-			// Verify mode was restored via updateGlobalState
-			expect(updateGlobalStateSpy).toHaveBeenCalledWith("mode", "architect")
+			// A restore sets this view's mode and leaves the new-view seed alone (multi-instance D2).
+			expect(provider.getInstanceSelection().mode).toBe("architect")
+			expect(updateGlobalStateSpy).not.toHaveBeenCalledWith("mode", "architect")
 		})
 
 		it("should use current mode if history item has no saved mode", async () => {

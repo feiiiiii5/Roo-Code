@@ -39,6 +39,13 @@ import {
 	isRetiredProvider,
 } from "@roo-code/types"
 import { aggregateTaskCostsRecursive, type AggregatedCosts } from "./aggregateTaskCosts"
+import {
+	type InstanceAutoApprove,
+	type InstanceSelection,
+	INSTANCE_AUTO_APPROVE_KEYS,
+	readInstanceSelectionSeeds,
+	isUserInitiatedMessage,
+} from "./instanceSelection"
 
 import { Package } from "../../shared/package"
 import { findLast } from "../../shared/array"
@@ -125,6 +132,20 @@ export class ClineProvider
 	public static readonly tabPanelId = `${Package.name}.TabPanelProvider`
 	private static activeInstances: Set<ClineProvider> = new Set()
 	private static providerCreatedListeners: Set<(provider: ClineProvider) => void> = new Set()
+	private static lastActiveInstance?: ClineProvider
+	// One history store per ContextProxy (one per extension host in production), shared by every view.
+	private static sharedHistoryStores: WeakMap<
+		object,
+		{ store: TaskHistoryStore; initialization?: Promise<boolean>; references: number }
+	> = new WeakMap()
+	private instanceSelection: InstanceSelection
+	private instanceProviderSettings?: ProviderSettings
+	private sharedChangeSubscription?: { dispose(): void }
+	private sharedRepostTimer?: ReturnType<typeof setTimeout>
+	private handlingMessages = 0
+	private sharedChangeWhileHandling = false
+	private sharedChangeSeq = 0
+	private postedSharedSeq = 0
 	private disposables: vscode.Disposable[] = []
 	private webviewDisposables: vscode.Disposable[] = []
 	private view?: vscode.WebviewView | vscode.WebviewPanel
@@ -171,12 +192,24 @@ export class ClineProvider
 
 		ClineProvider.activeInstances.add(this)
 
+		this.instanceSelection = readInstanceSelectionSeeds(this.contextProxy)
+
 		this.updateGlobalState("codebaseIndexModels", EMBEDDING_MODEL_PROFILES)
 
-		// Initialize the authoritative per-task file-based history store.
-		this.taskHistoryStore = new TaskHistoryStore(this.contextProxy.globalStorageUri.fsPath)
+		let sharedHistory = ClineProvider.sharedHistoryStores.get(this.contextProxy)
+		if (!sharedHistory) {
+			sharedHistory = { store: new TaskHistoryStore(this.contextProxy.globalStorageUri.fsPath), references: 0 }
+			ClineProvider.sharedHistoryStores.set(this.contextProxy, sharedHistory)
+		}
+		sharedHistory.references++
+		this.taskHistoryStore = sharedHistory.store
 		this.initializeTaskHistoryStore().catch((error) => {
 			this.log(`Failed to initialize TaskHistoryStore: ${error}`)
+		})
+
+		this.sharedChangeSubscription = this.contextProxy.onDidChangeShared(() => {
+			this.sharedChangeSeq++
+			this.scheduleSharedRepost()
 		})
 
 		this._workspaceTracker = new WorkspaceTracker(this)
@@ -313,6 +346,14 @@ export class ClineProvider
 	 * Initialize the TaskHistoryStore and migrate from globalState if needed.
 	 */
 	private async initializeTaskHistoryStore(): Promise<void> {
+		const sharedHistory = ClineProvider.sharedHistoryStores.get(this.contextProxy)!
+		sharedHistory.initialization ??= this.initializeSharedTaskHistoryStore()
+		const succeeded = await sharedHistory.initialization
+		// Legacy global history stays the fallback while the file store failed to start.
+		this.taskHistoryStoreInitialized = succeeded
+	}
+
+	private async initializeSharedTaskHistoryStore(): Promise<boolean> {
 		try {
 			await this.taskHistoryStore.initialize()
 
@@ -331,11 +372,204 @@ export class ClineProvider
 				await this.context.globalState.update(migrationKey, true)
 				this.log("[initializeTaskHistoryStore] Migration complete")
 			}
-
-			this.taskHistoryStoreInitialized = true
+			return true
 		} catch (error) {
 			this.log(`[initializeTaskHistoryStore] Error: ${error instanceof Error ? error.message : String(error)}`)
+			return false
 		}
+	}
+
+	// `seed` marks a user or tool change (D1/D2).
+
+	public getInstanceSelection(): Readonly<InstanceSelection> {
+		return this.instanceSelection
+	}
+
+	public async setInstanceMode(mode: string, options: { seed: boolean }): Promise<void> {
+		this.instanceSelection = { ...this.instanceSelection, mode }
+		if (options.seed) {
+			await this.contextProxy.setValue("mode", mode)
+		}
+	}
+
+	public async setInstanceApiConfig(
+		name: string,
+		providerSettings: ProviderSettings | undefined,
+		options: { seed: boolean },
+	): Promise<void> {
+		this.instanceSelection = { ...this.instanceSelection, apiConfigName: name }
+		this.instanceProviderSettings = providerSettings
+		if (options.seed) {
+			await this.contextProxy.setValue("currentApiConfigName", name)
+			if (providerSettings) {
+				await this.contextProxy.setProviderSettings(providerSettings)
+			}
+		}
+	}
+
+	public async setInstanceAutoApprove(values: InstanceAutoApprove, options: { seed: boolean }): Promise<void> {
+		this.instanceSelection = {
+			...this.instanceSelection,
+			autoApprove: { ...this.instanceSelection.autoApprove, ...values },
+		}
+		if (options.seed) {
+			// Write all auto-approve keys so new views copy the full set (FR7).
+			const autoApprove = this.instanceSelection.autoApprove as Record<string, unknown>
+			await this.contextProxy.setValues(
+				Object.fromEntries(INSTANCE_AUTO_APPROVE_KEYS.map((key) => [key, autoApprove[key] ?? false])),
+			)
+		}
+	}
+
+	/** The view's effective provider settings: its own profile, else the flat global seed (D11). */
+	private getInstanceProviderSettings(): ProviderSettings {
+		return this.instanceProviderSettings
+			? { ...this.instanceProviderSettings }
+			: this.contextProxy.getProviderSettings()
+	}
+
+	private resetInstanceSelectionToSeeds(): void {
+		const seeds = readInstanceSelectionSeeds(this.contextProxy)
+		// Reset clears the seed; name the default profile so its later saves reach this view.
+		this.instanceSelection = { ...seeds, apiConfigName: seeds.apiConfigName ?? "default" }
+		this.instanceProviderSettings = undefined
+	}
+
+	private scheduleSharedRepost(): void {
+		if (this.handlingMessages > 0) {
+			// The sending view posts its own state after the handler.
+			this.sharedChangeWhileHandling = true
+			return
+		}
+		if (this.sharedRepostTimer || this._disposed) return
+		// A macrotask, so a multi-key save whose writes flush separately still posts once.
+		this.sharedRepostTimer = setTimeout(() => {
+			this.sharedRepostTimer = undefined
+			if (this.isViewLaunched && !this._disposed) {
+				this.postStateToWebviewWithoutClineMessages().catch(() => {})
+			}
+		}, 0)
+	}
+
+	private async handleWebviewMessage(message: WebviewMessage): Promise<void> {
+		this.handlingMessages++
+		try {
+			await webviewMessageHandler(this, message)
+		} finally {
+			this.handlingMessages--
+			if (this.handlingMessages === 0 && this.sharedChangeWhileHandling) {
+				this.sharedChangeWhileHandling = false
+				// A post that started before the latest shared change may lack it.
+				if (this.postedSharedSeq < this.sharedChangeSeq) this.scheduleSharedRepost()
+			}
+		}
+	}
+
+	/** For shared values the shared-change broadcast cannot see, such as VS Code configuration. */
+	public async postStateToEveryView(): Promise<void> {
+		await this.postStateToWebview()
+		for (const instance of ClineProvider.otherInstances(this)) await instance.postStateToWebview()
+	}
+
+	private static otherInstances(source: ClineProvider): ClineProvider[] {
+		return Array.from(this.activeInstances).filter((instance) => instance !== source && !instance.isDisposed)
+	}
+
+	/**
+	 * Reloads this view's provider settings from `name` and applies them to its running task (D11).
+	 * Runs in the view's profile unit and re-checks the selection, so a concurrent switch wins.
+	 */
+	private async reloadSelectedProfile(name: string): Promise<void> {
+		// Keep the epoch so a concurrent history restore still runs.
+		await this.runProfileUnit(async () => {
+			if (this.instanceSelection.apiConfigName !== name) return
+			await this.loadInstanceProviderSettings(name)
+			if (this.instanceSelection.apiConfigName !== name) return
+			this.updateTaskApiHandlerIfNeeded(this.getInstanceProviderSettings(), { forceRebuild: true })
+		}, false)
+		await this.postStateToWebview()
+	}
+
+	/** A saved profile changes every view that has it selected (D11). */
+	private static async notifyProfileSaved(source: ClineProvider, name: string): Promise<void> {
+		for (const instance of this.otherInstances(source)) {
+			if (instance.instanceSelection.apiConfigName !== name) continue
+			await instance.reloadSelectedProfile(name)
+		}
+	}
+
+	/** A rename is also a save, so other views on it switch to the new name and reload (D2, D11). */
+	public static async notifyProfileRenamed(source: ClineProvider, oldName: string, newName: string): Promise<void> {
+		for (const instance of this.otherInstances(source)) {
+			if (instance.instanceSelection.apiConfigName !== oldName) continue
+			await instance.runProfileUnit(async () => instance.renameSelectedProfile(oldName, newName), false)
+			await instance.reloadSelectedProfile(newName)
+		}
+	}
+
+	private async renameSelectedProfile(oldName: string, newName: string): Promise<void> {
+		if (this.instanceSelection.apiConfigName !== oldName) return
+		this.instanceSelection = { ...this.instanceSelection, apiConfigName: newName }
+		if (this.getCurrentTask()?.taskApiConfigName === oldName) {
+			await this.persistStickyProviderProfileToCurrentTask(newName)
+		}
+	}
+
+	/** Views that selected a deleted profile or mode fall back to the seed (D2). */
+	private static async notifySelectionDeleted(
+		source: ClineProvider,
+		deleted: { apiConfigName?: string; mode?: string },
+	): Promise<void> {
+		for (const instance of this.otherInstances(source)) {
+			const seeds = readInstanceSelectionSeeds(instance.contextProxy)
+			let modeChanged = false
+			if (deleted.mode && instance.instanceSelection.mode === deleted.mode) {
+				const fallbackMode = seeds.mode === deleted.mode ? defaultModeSlug : seeds.mode
+				instance.instanceSelection = { ...instance.instanceSelection, mode: fallbackMode }
+				modeChanged = true
+			}
+			if (deleted.apiConfigName && instance.instanceSelection.apiConfigName === deleted.apiConfigName) {
+				instance.instanceSelection = { ...instance.instanceSelection, apiConfigName: seeds.apiConfigName }
+				if (seeds.apiConfigName) {
+					await instance.reloadSelectedProfile(seeds.apiConfigName)
+					continue
+				}
+				instance.instanceProviderSettings = undefined
+				modeChanged = true
+			}
+			if (modeChanged) await instance.postStateToWebview()
+		}
+	}
+
+	private static notifyHistoryItemUpdated(source: ClineProvider, item: HistoryItem, broadcast: boolean): void {
+		for (const instance of this.otherInstances(source)) {
+			instance.recentTasksCache = undefined
+			if (broadcast && instance.isViewLaunched) {
+				instance.postMessageToWebview({ type: "taskHistoryItemUpdated", taskHistoryItem: item })
+			}
+		}
+	}
+
+	private static notifyHistoryChanged(source: ClineProvider): void {
+		for (const instance of this.otherInstances(source)) {
+			instance.recentTasksCache = undefined
+			instance.broadcastTaskHistoryUpdate().catch(() => {})
+		}
+	}
+
+	private notifyHistoryEntryWritten(id: string): void {
+		const item = this.taskHistoryStore.get(id)
+		if (item) ClineProvider.notifyHistoryItemUpdated(this, item, true)
+	}
+
+	private markActive(): void {
+		ClineProvider.lastActiveInstance = this
+	}
+
+	/** Resolves a task of this view by id; without an id, the current task (legacy webview messages). */
+	public findTaskInStack(taskId?: string): Task | undefined {
+		if (!taskId) return this.getCurrentTask()
+		return this.clineStack.find((task) => task.taskId === taskId)
 	}
 
 	/**
@@ -574,9 +808,19 @@ export class ClineProvider
 		await this.skillsManager?.dispose()
 		this.skillsManager = undefined
 		this.customModesManager?.dispose()
-		this.taskHistoryStore.dispose()
+		this.sharedChangeSubscription?.dispose()
+		if (this.sharedRepostTimer) clearTimeout(this.sharedRepostTimer)
+		const sharedHistory = ClineProvider.sharedHistoryStores.get(this.contextProxy)
+		if (sharedHistory?.store === this.taskHistoryStore) {
+			sharedHistory.references--
+			if (sharedHistory.references <= 0) {
+				this.taskHistoryStore.dispose()
+				ClineProvider.sharedHistoryStores.delete(this.contextProxy)
+			}
+		}
 		this.log("Disposed all disposables")
 		ClineProvider.activeInstances.delete(this)
+		if (ClineProvider.lastActiveInstance === this) ClineProvider.lastActiveInstance = undefined
 
 		// Clean up any event listeners attached to this provider
 		this.removeAllListeners()
@@ -584,8 +828,28 @@ export class ClineProvider
 		McpServerManager.unregisterProvider(this)
 	}
 
+	/** Commands go to the last-active visible view, else the last visible one (D8). */
 	public static getVisibleInstance(): ClineProvider | undefined {
+		const lastActive = this.lastActiveInstance
+		if (lastActive && this.activeInstances.has(lastActive) && lastActive.view?.visible === true) {
+			return lastActive
+		}
 		return findLast(Array.from(this.activeInstances), (instance) => instance.view?.visible === true)
+	}
+
+	/** Title-bar commands name their location; palette and keybindings use getVisibleInstance (FR9). */
+	public static getInstanceForLocation(location: "sidebar" | "editor"): ClineProvider | undefined {
+		const instances = Array.from(this.activeInstances).filter((instance) => !instance.isDisposed)
+		const target =
+			location === "sidebar"
+				? findLast(instances, (instance) => instance.renderContext === "sidebar")
+				: findLast(
+						instances,
+						(instance) =>
+							instance.renderContext === "editor" &&
+							(instance.view as vscode.WebviewPanel | undefined)?.active === true,
+					)
+		return target ?? this.getVisibleInstance()
 	}
 
 	public static async getInstance(): Promise<ClineProvider | undefined> {
@@ -763,9 +1027,13 @@ export class ClineProvider
 		if ("onDidChangeViewState" in webviewView) {
 			// WebviewView and WebviewPanel have all the same properties except
 			// for this visibility listener panel.
-			const viewStateDisposable = webviewView.onDidChangeViewState(() => {
+			const viewStateDisposable = webviewView.onDidChangeViewState((event) => {
 				if (this.view?.visible) {
+					if ((event as vscode.WebviewPanelOnDidChangeViewStateEvent | undefined)?.webviewPanel?.active) {
+						this.markActive()
+					}
 					this.postMessageToWebview({ type: "action", action: "didBecomeVisible" })
+					this.postStateToWebviewWithoutClineMessages().catch(() => {})
 				}
 			})
 
@@ -774,7 +1042,9 @@ export class ClineProvider
 			// sidebar
 			const visibilityDisposable = webviewView.onDidChangeVisibility(() => {
 				if (this.view?.visible) {
+					this.markActive()
 					this.postMessageToWebview({ type: "action", action: "didBecomeVisible" })
+					this.postStateToWebviewWithoutClineMessages().catch(() => {})
 				}
 			})
 
@@ -895,8 +1165,8 @@ export class ClineProvider
 			return undefined
 		}
 		if (this.profileSelectionEpoch !== epochAtPrepare) {
-			task.updateApiConfiguration(this.contextProxy.getProviderSettings())
-			task.setTaskApiConfigName(this.contextProxy.getValue("currentApiConfigName"))
+			task.updateApiConfiguration(this.getInstanceProviderSettings())
+			task.setTaskApiConfigName(this.instanceSelection.apiConfigName)
 		}
 		// Installation and start must share one synchronous identity boundary.
 		this.clineStack[this.clineStack.length - 1] = task
@@ -919,7 +1189,7 @@ export class ClineProvider
 		}
 		await this.runProfileUnit(async () => {
 			if (this.profileSelectionEpoch !== epochAtPrepare || this.getCurrentTask() !== task) return
-			if (preparedHistory.mode) await this.contextProxy.setValue("mode", preparedHistory.mode)
+			if (preparedHistory.mode) await this.setInstanceMode(preparedHistory.mode, { seed: false })
 			if (this.getCurrentTask() !== task) return
 			if (preparedProfile) {
 				await this.activateProviderProfileInner(
@@ -977,7 +1247,7 @@ export class ClineProvider
 				historyItem.mode = defaultModeSlug
 			}
 
-			await this.updateGlobalState("mode", historyItem.mode)
+			await this.setInstanceMode(historyItem.mode, { seed: false })
 
 			// Load the saved API config for the restored mode if it exists.
 			// Skip mode-based profile activation if historyItem.apiConfigName exists,
@@ -1005,7 +1275,7 @@ export class ClineProvider
 							const hasActualSettings = !!fullProfile.apiProvider
 
 							if (hasActualSettings) {
-								await this.activateProviderProfile({ name: profile.name })
+								await this.activateProviderProfile({ name: profile.name }, { seed: false })
 							} else {
 								// The task will continue with the current/default configuration.
 							}
@@ -1322,7 +1592,10 @@ export class ClineProvider
 	 * @param webview A reference to the extension webview
 	 */
 	private setWebviewMessageListener(webview: vscode.Webview) {
-		const onReceiveMessage = async (message: WebviewMessage) => webviewMessageHandler(this, message)
+		const onReceiveMessage = async (message: WebviewMessage) => {
+			if (isUserInitiatedMessage(message)) this.markActive()
+			return this.handleWebviewMessage(message)
+		}
 
 		const messageDisposable = webview.onDidReceiveMessage(onReceiveMessage)
 		this.webviewDisposables.push(messageDisposable)
@@ -1332,7 +1605,8 @@ export class ClineProvider
 	 * Handle switching to a new mode, including updating the associated API configuration
 	 * @param newMode The mode to switch to
 	 */
-	public async handleModeSwitch(newMode: Mode) {
+	public async handleModeSwitch(newMode: Mode, options: { seed?: boolean } = {}) {
+		const seed = options.seed ?? true
 		const task = this.getCurrentTask()
 
 		if (task) {
@@ -1359,7 +1633,7 @@ export class ClineProvider
 			}
 		}
 
-		await this.updateGlobalState("mode", newMode)
+		await this.setInstanceMode(newMode, { seed })
 
 		this.emit(RooCodeEventName.ModeChanged, newMode)
 
@@ -1392,7 +1666,7 @@ export class ClineProvider
 				const hasActualSettings = !!fullProfile.apiProvider
 
 				if (hasActualSettings) {
-					await this.activateProviderProfile({ name: profile.name })
+					await this.activateProviderProfile({ name: profile.name }, { seed })
 				} else {
 					// The task will continue with the current/default configuration.
 				}
@@ -1401,7 +1675,7 @@ export class ClineProvider
 			}
 		} else {
 			// If no saved config for this mode, save current config as default.
-			const currentApiConfigNameAfter = this.getGlobalState("currentApiConfigName")
+			const currentApiConfigNameAfter = this.instanceSelection.apiConfigName
 
 			if (currentApiConfigNameAfter) {
 				const config = listApiConfig.find((c) => c.name === currentApiConfigNameAfter)
@@ -1477,13 +1751,12 @@ export class ClineProvider
 				const id = await this.providerSettingsManager.saveConfig(name, providerSettings)
 
 				if (activate) {
-					const { mode } = await this.getState()
+					const mode = this.instanceSelection.mode
 
 					await Promise.all([
 						this.updateGlobalState("listApiConfigMeta", await this.providerSettingsManager.listConfig()),
-						this.updateGlobalState("currentApiConfigName", name),
+						this.setInstanceApiConfig(name, providerSettings, { seed: true }),
 						this.providerSettingsManager.setModeConfig(mode, id),
-						this.contextProxy.setProviderSettings(providerSettings),
 					])
 
 					// TODO: Rename `buildApiHandler` for clarity (e.g. `getProviderClient`).
@@ -1497,6 +1770,7 @@ export class ClineProvider
 				return id
 			})
 			await this.postStateToWebview()
+			await ClineProvider.notifyProfileSaved(this, name)
 			return id
 		} catch (error) {
 			this.log(
@@ -1511,15 +1785,16 @@ export class ClineProvider
 	async deleteProviderProfile(profileToDelete: ProviderSettingsEntry) {
 		await this.runProfileUnit(async () => {
 			const globalSettings = this.contextProxy.getValues()
-			let profileToActivate: string | undefined = globalSettings.currentApiConfigName
+			const fallbackProfile = this.getProviderProfileEntries().find(
+				({ name }) => name !== profileToDelete.name,
+			)?.name
+			const seedProfile = globalSettings.currentApiConfigName
+			// The seed moves only when it was the deleted profile (D2).
+			const profileToActivate =
+				seedProfile && seedProfile !== profileToDelete.name ? seedProfile : fallbackProfile
+			const ownSelectionDeleted = this.instanceSelection.apiConfigName === profileToDelete.name
 
-			if (profileToDelete.name === profileToActivate) {
-				profileToActivate = this.getProviderProfileEntries().find(
-					({ name }) => name !== profileToDelete.name,
-				)?.name
-			}
-
-			if (!profileToActivate) {
+			if (!profileToActivate || !fallbackProfile) {
 				throw new Error("You cannot delete the last profile")
 			}
 
@@ -1530,9 +1805,95 @@ export class ClineProvider
 				currentApiConfigName: profileToActivate,
 				listApiConfigMeta: entries,
 			})
+			if (ownSelectionDeleted || !this.instanceSelection.apiConfigName) {
+				this.instanceSelection = { ...this.instanceSelection, apiConfigName: profileToActivate }
+				this.instanceProviderSettings = undefined
+				await this.loadInstanceProviderSettings(profileToActivate)
+				this.updateTaskApiHandlerIfNeeded(this.getInstanceProviderSettings(), { forceRebuild: true })
+			}
 		})
 
 		await this.postStateToWebview()
+		await ClineProvider.notifySelectionDeleted(this, { apiConfigName: profileToDelete.name })
+	}
+
+	/** Called after a profile was removed from storage (webview delete path). The seed moves only if deleted (D2). */
+	public async handleProviderProfileDeleted(deletedName: string, fallbackName: string): Promise<void> {
+		const seedName = this.contextProxy.getValue("currentApiConfigName")
+		const seedDeleted = !seedName || seedName === deletedName
+		if (seedDeleted) await this.contextProxy.setValue("currentApiConfigName", fallbackName)
+		if (this.instanceSelection.apiConfigName === deletedName) {
+			await this.activateProviderProfile({ name: seedDeleted ? fallbackName : seedName }, { seed: seedDeleted })
+		} else {
+			await this.runProfileUnit(async () => {
+				await this.contextProxy.setValue("listApiConfigMeta", await this.providerSettingsManager.listConfig())
+			})
+			await this.postStateToWebview()
+		}
+		await ClineProvider.notifySelectionDeleted(this, { apiConfigName: deletedName })
+	}
+
+	/** Called after a profile was renamed in storage; every view keeps it selected under the new name. */
+	public async handleProviderProfileRenamed(oldName: string, newName: string): Promise<void> {
+		const seedRenamed = this.contextProxy.getValue("currentApiConfigName") === oldName
+		if (seedRenamed) await this.contextProxy.setValue("currentApiConfigName", newName)
+		if (this.instanceSelection.apiConfigName === oldName) {
+			this.instanceSelection = { ...this.instanceSelection, apiConfigName: newName }
+		}
+		await ClineProvider.notifyProfileRenamed(this, oldName, newName)
+		if (this.instanceSelection.apiConfigName === newName) {
+			await this.activateProviderProfile({ name: newName }, { seed: seedRenamed })
+		} else {
+			await this.contextProxy.setValue("listApiConfigMeta", await this.providerSettingsManager.listConfig())
+			await this.postStateToWebview()
+		}
+	}
+
+	/** API `setConfiguration`: per-view keys apply to this (sidebar) view as before D1, and the profile is shared. */
+	public async setConfigurationFromApi(values: RooCodeSettings): Promise<void> {
+		// Without a name, the settings go to this view's selected profile so they take effect, as before D11.
+		const name = values.currentApiConfigName || this.instanceSelection.apiConfigName || "default"
+		const providerValues = Object.fromEntries(
+			Object.entries(values).filter(([key]) => PROVIDER_SETTINGS_KEYS.includes(key as keyof ProviderSettings)),
+		) as ProviderSettings
+		const hasProviderValues = Object.keys(providerValues).length > 0
+		await this.runProfileUnit(async () => {
+			this.applyInstanceValues(values)
+			await this.contextProxy.setValues(values)
+			if (!hasProviderValues) return
+			// saveConfig replaces the profile, so unnamed partial settings overlay the stored one.
+			const stored = values.currentApiConfigName
+				? {}
+				: await this.providerSettingsManager.getProfile({ name }).then(
+						({ name: _name, id: _id, ...profile }) => profile,
+						() => ({}),
+					)
+			await this.providerSettingsManager.saveConfig(name, { ...stored, ...providerValues })
+			if (this.instanceSelection.apiConfigName === name) {
+				await this.loadInstanceProviderSettings(name)
+				this.updateTaskApiHandlerIfNeeded(this.getInstanceProviderSettings(), { forceRebuild: true })
+			}
+		})
+		await this.postStateToWebview()
+		if (hasProviderValues) await ClineProvider.notifyProfileSaved(this, name)
+	}
+
+	/** Called after a profile was saved without activation, so views using it reload (D11). */
+	public async handleProviderProfileSaved(name: string): Promise<void> {
+		await this.contextProxy.setValue("listApiConfigMeta", await this.providerSettingsManager.listConfig())
+		if (this.instanceSelection.apiConfigName === name) await this.reloadSelectedProfile(name)
+		await ClineProvider.notifyProfileSaved(this, name)
+	}
+
+	/** Called after a custom mode was deleted. */
+	public async handleModeDeleted(deletedSlug: string): Promise<void> {
+		if (this.contextProxy.getValue("mode") === deletedSlug) {
+			await this.contextProxy.setValue("mode", defaultModeSlug)
+		}
+		if (this.instanceSelection.mode === deletedSlug) {
+			await this.setInstanceMode(defaultModeSlug, { seed: false })
+		}
+		await ClineProvider.notifySelectionDeleted(this, { mode: deletedSlug })
 	}
 
 	private async persistStickyProviderProfileToCurrentTask(apiConfigName: string): Promise<void> {
@@ -1563,7 +1924,7 @@ export class ClineProvider
 
 	async activateProviderProfile(
 		args: { name: string } | { id: string },
-		options?: { persistModeConfig?: boolean; persistTaskHistory?: boolean },
+		options?: { persistModeConfig?: boolean; persistTaskHistory?: boolean; seed?: boolean },
 	) {
 		const result = await this.runProfileUnit(() => this.activateProviderProfileInner(args, options))
 		await this.postStateToWebview()
@@ -1577,21 +1938,21 @@ export class ClineProvider
 
 	private async activateProviderProfileInner(
 		args: { name: string } | { id: string },
-		options?: { persistModeConfig?: boolean; persistTaskHistory?: boolean; task?: Task },
+		options?: { persistModeConfig?: boolean; persistTaskHistory?: boolean; task?: Task; seed?: boolean },
 	) {
 		const { name, id, ...providerSettings } = await this.providerSettingsManager.activateProfile(args)
 
 		const persistModeConfig = options?.persistModeConfig ?? true
 		const persistTaskHistory = options?.persistTaskHistory ?? true
+		// Restores (history, resume) set only this view; a user or mode-switch selection is a seed (D2).
+		const seed = options?.seed ?? persistTaskHistory
 
-		// See `upsertProviderProfile` for a description of what this is doing.
 		await Promise.all([
 			this.contextProxy.setValue("listApiConfigMeta", await this.providerSettingsManager.listConfig()),
-			this.contextProxy.setValue("currentApiConfigName", name),
-			this.contextProxy.setProviderSettings(providerSettings),
+			this.setInstanceApiConfig(name, providerSettings, { seed }),
 		])
 
-		const { mode } = await this.getState()
+		const mode = this.instanceSelection.mode
 
 		if (id && persistModeConfig) {
 			await this.providerSettingsManager.setModeConfig(mode, id)
@@ -1621,13 +1982,18 @@ export class ClineProvider
 					profiles[0].apiProvider = apiConfiguration.apiProvider
 				}
 			}
-			let name = this.contextProxy.getValue("currentApiConfigName")
+			let name = this.instanceSelection.apiConfigName ?? this.contextProxy.getValue("currentApiConfigName")
 			let activated
 			if (name && !(await this.providerSettingsManager.hasConfig(name)) && profiles.length > 0) {
 				name = profiles[0].name
 				activated = await this.activateProviderProfileInner({ name })
+			} else if (name && !this.instanceProviderSettings && (await this.providerSettingsManager.hasConfig(name))) {
+				await this.loadInstanceProviderSettings(name)
 			}
-			await this.contextProxy.setValue("currentApiConfigName", name)
+			if (name) this.instanceSelection = { ...this.instanceSelection, apiConfigName: name }
+			if (!this.contextProxy.getValue("currentApiConfigName") || activated) {
+				await this.contextProxy.setValue("currentApiConfigName", name)
+			}
 			await this.contextProxy.setValue("listApiConfigMeta", profiles)
 			return activated
 		})
@@ -1638,6 +2004,25 @@ export class ClineProvider
 				name: activated.name,
 				provider: activated.providerSettings.apiProvider,
 			})
+		}
+	}
+
+	/** Loads the selected profile's saved settings without touching seeds (D11). */
+	private async loadInstanceProviderSettings(name: string): Promise<void> {
+		try {
+			const {
+				name: _name,
+				id: _id,
+				...providerSettings
+			} = await this.providerSettingsManager.getProfile({
+				name,
+			})
+			// A concurrent switch wins; do not cache settings for the old profile.
+			if (this.instanceSelection.apiConfigName !== name) return
+			// An empty CLI default profile must not replace runtime-injected settings.
+			if (providerSettings.apiProvider) this.instanceProviderSettings = providerSettings
+		} catch (error) {
+			this.log(`[loadInstanceProviderSettings] ${String(error)}`)
 		}
 	}
 
@@ -1835,6 +2220,7 @@ export class ClineProvider
 		const { root } = await this.getSessionHistory(id)
 		await this.taskHistoryStore.updateIfPresent(root.id, () => ({ sessionCompletedAt: Date.now() }))
 		this.recentTasksCache = undefined
+		this.notifyHistoryEntryWritten(root.id)
 		await this.postStateToWebview()
 	}
 
@@ -1842,6 +2228,7 @@ export class ClineProvider
 		const { root } = await this.getSessionHistory(id)
 		await this.taskHistoryStore.updateIfPresent(root.id, () => ({ sessionCompletedAt: undefined }))
 		this.recentTasksCache = undefined
+		this.notifyHistoryEntryWritten(root.id)
 		await this.postStateToWebview()
 	}
 
@@ -1862,6 +2249,7 @@ export class ClineProvider
 				awaitingChildId: undefined,
 			}))
 			this.recentTasksCache = undefined
+			this.notifyHistoryEntryWritten(root.id)
 			await this.showTaskWithId(root.id)
 			vscode.window.showWarningMessage(
 				t("common:session_history.resume_fallback", {
@@ -2001,6 +2389,7 @@ export class ClineProvider
 			// Delete all tasks from state in one batch
 			await this.taskHistoryStore.deleteMany(allIdsToDelete)
 			this.recentTasksCache = undefined
+			ClineProvider.notifyHistoryChanged(this)
 
 			// Delete associated shadow repositories or branches and task directories
 			const globalStorageDir = this.contextProxy.globalStorageUri.fsPath
@@ -2043,6 +2432,7 @@ export class ClineProvider
 	async deleteTaskFromState(id: string) {
 		await this.taskHistoryStore.delete(id)
 		this.recentTasksCache = undefined
+		ClineProvider.notifyHistoryChanged(this)
 
 		await this.postStateToWebview()
 	}
@@ -2053,6 +2443,7 @@ export class ClineProvider
 	}
 
 	async postStateToWebview() {
+		this.postedSharedSeq = this.sharedChangeSeq
 		const state = await this.getStateToPostToWebview()
 		this.clineMessagesSeq++
 		state.clineMessagesSeq = this.clineMessagesSeq
@@ -2087,6 +2478,7 @@ export class ClineProvider
 	 *   without interfering with task message streaming.
 	 */
 	async postStateToWebviewWithoutClineMessages(): Promise<void> {
+		this.postedSharedSeq = this.sharedChangeSeq
 		const state = await this.getStateToPostToWebview()
 		const { clineMessages: _omitMessages, taskHistory: _omitHistory, ...rest } = state
 		this.postMessageToWebview({ type: "state", state: rest })
@@ -2187,6 +2579,7 @@ export class ClineProvider
 			terminalZshOhMy,
 			terminalZshP10k,
 			terminalZdotdir,
+			terminalOutputPreviewSize,
 			mcpEnabled,
 			currentApiConfigName,
 			listApiConfigMeta,
@@ -2275,6 +2668,7 @@ export class ClineProvider
 			terminalZshOhMy: terminalZshOhMy ?? false,
 			terminalZshP10k: terminalZshP10k ?? false,
 			terminalZdotdir: terminalZdotdir ?? false,
+			terminalOutputPreviewSize: terminalOutputPreviewSize ?? "medium",
 			mcpEnabled: mcpEnabled ?? true,
 			currentApiConfigName: currentApiConfigName ?? "default",
 			listApiConfigMeta: listApiConfigMeta ?? [],
@@ -2365,8 +2759,17 @@ export class ClineProvider
 				? stateValues.apiProvider
 				: "openrouter"
 
-		// Build the apiConfiguration object combining state values and secrets.
-		const providerSettings = this.contextProxy.getProviderSettings()
+		const selection = this.instanceSelection
+		const autoApprove = selection.autoApprove
+		// Per-view keys come from this view's selection, never the shared seeds (D1).
+		stateValues.mode = selection.mode
+		// A view without a recorded profile must not follow another view's later seed write.
+		stateValues.currentApiConfigName = selection.apiConfigName ?? "default"
+		for (const key of INSTANCE_AUTO_APPROVE_KEYS) {
+			;(stateValues as Record<string, unknown>)[key] = autoApprove[key]
+		}
+
+		const providerSettings = this.getInstanceProviderSettings()
 
 		// Ensure apiProvider is set properly if not already in state
 		if (!providerSettings.apiProvider) {
@@ -2419,6 +2822,7 @@ export class ClineProvider
 			terminalZshOhMy: stateValues.terminalZshOhMy ?? false,
 			terminalZshP10k: stateValues.terminalZshP10k ?? false,
 			terminalZdotdir: stateValues.terminalZdotdir ?? false,
+			terminalOutputPreviewSize: stateValues.terminalOutputPreviewSize ?? "medium",
 			mode: stateValues.mode ?? defaultModeSlug,
 			language: stateValues.language ?? formatLanguage(vscode.env.language),
 			mcpEnabled: stateValues.mcpEnabled ?? true,
@@ -2499,6 +2903,7 @@ export class ClineProvider
 			const updatedItem = this.taskHistoryStore.get(item.id) ?? item
 			await this.postMessageToWebview({ type: "taskHistoryItemUpdated", taskHistoryItem: updatedItem })
 		}
+		ClineProvider.notifyHistoryItemUpdated(this, this.taskHistoryStore.get(item.id) ?? item, broadcast)
 
 		return history
 	}
@@ -2539,7 +2944,7 @@ export class ClineProvider
 	}
 
 	public async setValue<K extends keyof RooCodeSettings>(key: K, value: RooCodeSettings[K]) {
-		await this.contextProxy.setValue(key, value)
+		await this.setValues({ [key]: value } as RooCodeSettings)
 	}
 
 	public getValue<K extends keyof RooCodeSettings>(key: K) {
@@ -2560,17 +2965,65 @@ export class ClineProvider
 		return result
 	}
 
+	/** Shared write that also applies per-view keys to this view, as the sidebar did before D1. */
 	public async setValues(values: RooCodeSettings) {
+		this.applyInstanceValues(values)
 		if (
 			Object.keys(values).some(
 				(key) =>
 					key === "currentApiConfigName" || PROVIDER_SETTINGS_KEYS.includes(key as keyof ProviderSettings),
 			)
 		) {
-			await this.runProfileUnit(() => this.contextProxy.setValues(values))
+			await this.runProfileUnit(async () => {
+				await this.contextProxy.setValues(values)
+				const name = values.currentApiConfigName
+				if (typeof name === "string" && this.instanceSelection.apiConfigName === name) {
+					await this.loadInstanceProviderSettings(name)
+				} else if (typeof name !== "string" && this.instanceProviderSettings) {
+					// Unnamed provider settings apply to this view at once, as before D11.
+					const overrides = Object.fromEntries(
+						Object.entries(values).filter(([key]) =>
+							PROVIDER_SETTINGS_KEYS.includes(key as keyof ProviderSettings),
+						),
+					)
+					this.instanceProviderSettings = { ...this.instanceProviderSettings, ...overrides }
+				}
+			})
 		} else {
 			await this.contextProxy.setValues(values)
 		}
+	}
+
+	/** Mirrors per-view keys written through the shared setters onto this view (seeds are written by the caller). */
+	private applyInstanceValues(values: RooCodeSettings): void {
+		if (typeof values.mode === "string") {
+			this.instanceSelection = { ...this.instanceSelection, mode: values.mode }
+		}
+		if (typeof values.currentApiConfigName === "string") {
+			this.instanceSelection = { ...this.instanceSelection, apiConfigName: values.currentApiConfigName }
+			this.instanceProviderSettings = undefined
+		}
+		const autoApprove: InstanceAutoApprove = {}
+		let hasAutoApprove = false
+		for (const key of INSTANCE_AUTO_APPROVE_KEYS) {
+			if (key in values) {
+				;(autoApprove as Record<string, unknown>)[key] = (values as Record<string, unknown>)[key]
+				hasAutoApprove = true
+			}
+		}
+		if (hasAutoApprove) {
+			this.instanceSelection = {
+				...this.instanceSelection,
+				autoApprove: { ...this.instanceSelection.autoApprove, ...autoApprove },
+			}
+		}
+	}
+
+	/** Settings import applies the imported seeds to the importing view only (D2). */
+	public async applyImportedSelection(): Promise<void> {
+		this.resetInstanceSelectionToSeeds()
+		const name = this.instanceSelection.apiConfigName
+		if (name) await this.loadInstanceProviderSettings(name)
 	}
 
 	public async importSettingsFromPathAsUnit(filePath: string): Promise<ImportResult> {
@@ -2578,7 +3031,11 @@ export class ClineProvider
 		if (!parsed.success) return parsed
 		try {
 			await importCustomModes(parsed.globalSettings.customModes, this.customModesManager)
-			return await this.runProfileUnit(() => applyImportedProfiles(parsed, this))
+			return await this.runProfileUnit(async () => {
+				const result = await applyImportedProfiles(parsed, this)
+				if (result.success) await this.applyImportedSelection()
+				return result
+			})
 		} catch (error) {
 			return { success: false, error: error instanceof Error ? error.message : "Unknown error" }
 		}
@@ -2600,10 +3057,21 @@ export class ClineProvider
 		await this.runProfileUnit(async () => {
 			await this.contextProxy.resetAllState()
 			await this.providerSettingsManager.resetAllConfigs()
+			this.resetInstanceSelectionToSeeds()
 		})
 		await this.customModesManager.resetCustomModes()
 		await this.removeClineFromStack()
 		await this.postStateToWebview()
+		// Other views drop their tasks too, so no old API key stays in memory.
+		for (const instance of ClineProvider.otherInstances(this)) {
+			try {
+				await instance.removeClineFromStack()
+			} catch (error) {
+				this.log(`resetState: failed to stop a view's task: ${error}`)
+			}
+			await instance.runProfileUnit(async () => instance.resetInstanceSelectionToSeeds())
+			await instance.postStateToWebview()
+		}
 		await this.postMessageToWebview({ type: "action", action: "chatButtonClicked" })
 	}
 
@@ -2762,6 +3230,7 @@ export class ClineProvider
 		if (configuration) {
 			if (configuration.currentApiConfigName) {
 				const activated = await this.runProfileUnit(async () => {
+					this.applyInstanceValues(configuration)
 					await this.contextProxy.setValues(configuration)
 					return this.activateProviderProfileInner({ name: configuration.currentApiConfigName! })
 				})
@@ -3100,7 +3569,8 @@ export class ClineProvider
 		//    The mode switch must happen before createTask() because the Task constructor
 		//    initializes its mode from provider.getState() during initializeTaskMode().
 		try {
-			await this.handleModeSwitch(mode as any)
+			// Delegation restores mode without changing the user's seed (D2, B13).
+			await this.handleModeSwitch(mode as any, { seed: false })
 		} catch (e) {
 			this.log(
 				`[delegateParentAndOpenChild] handleModeSwitch failed for mode '${mode}': ${

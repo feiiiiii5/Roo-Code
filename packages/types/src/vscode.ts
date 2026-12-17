@@ -31,8 +31,14 @@ export const commandIds = [
 
 	"plusButtonClicked",
 	"historyButtonClicked",
+	"sidebarPlusButtonClicked",
+	"editorPlusButtonClicked",
+	"sidebarHistoryButtonClicked",
+	"editorHistoryButtonClicked",
 	"popoutButtonClicked",
 	"settingsButtonClicked",
+	"sidebarSettingsButtonClicked",
+	"editorSettingsButtonClicked",
 
 	"openInNewTab",
 

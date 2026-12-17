@@ -45,7 +45,7 @@ export class SkillTool extends BaseTool<"skill"> {
 
 			// Get current mode for skill resolution
 			const state = await provider?.getState()
-			const currentMode = state?.mode ?? "code"
+			const currentMode = task.resolveTaskMode(state?.mode)
 
 			// Fetch skill content
 			const skillContent = await resolveSkillContentForMode(skillsManager, skillName, currentMode)

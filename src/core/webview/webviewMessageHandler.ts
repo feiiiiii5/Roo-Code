@@ -70,6 +70,7 @@ import { getCommand } from "../../utils/commands"
 const ALLOWED_VSCODE_SETTINGS = new Set(["terminal.integrated.inheritEnv"])
 
 import { setPendingTodoList } from "../tools/UpdateTodoListTool"
+import { type InstanceAutoApprove, isInstanceAutoApproveKey, isInstanceSelectionKey } from "./instanceSelection"
 import {
 	handleListWorktrees,
 	handleCreateWorktree,
@@ -596,6 +597,8 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 
 		case "updateSettings":
 			if (message.updatedSettings) {
+				// Per-view keys go to the sending view only (multi-instance D6).
+				const instanceAutoApprove: InstanceAutoApprove = {}
 				for (const [key, value] of Object.entries(message.updatedSettings)) {
 					let newValue = value
 
@@ -684,7 +687,19 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 						}
 					}
 
+					if (isInstanceAutoApproveKey(key)) {
+						instanceAutoApprove[key] = newValue as never
+						continue
+					}
+					if (isInstanceSelectionKey(key)) {
+						continue
+					}
+
 					await provider.contextProxy.setValue(key as keyof RooCodeSettings, newValue)
+				}
+
+				if (Object.keys(instanceAutoApprove).length > 0) {
+					await provider.setInstanceAutoApprove(instanceAutoApprove, { seed: true })
 				}
 
 				await provider.postStateToWebview()
@@ -1546,7 +1561,7 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 			break
 
 		case "autoApprovalEnabled":
-			await updateGlobalState("autoApprovalEnabled", message.bool ?? false)
+			await provider.setInstanceAutoApprove({ autoApprovalEnabled: message.bool ?? false }, { seed: true })
 			await provider.postStateToWebview()
 			break
 		case "enhancePrompt":
@@ -1705,10 +1720,11 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 			break
 		}
 		case "updateTodoList": {
-			const payload = message.payload as { todos?: any[] }
+			const payload = message.payload as { todos?: any[]; taskId?: string }
 			const todos = payload?.todos
-			if (Array.isArray(todos)) {
-				await setPendingTodoList(todos)
+			const targetTask = provider.findTaskInStack(payload?.taskId)
+			if (Array.isArray(todos) && targetTask) {
+				setPendingTodoList(targetTask, todos)
 			}
 			break
 		}
@@ -1735,8 +1751,7 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 			if (message.text && message.apiConfiguration) {
 				try {
 					await provider.providerSettingsManager.saveConfig(message.text, message.apiConfiguration)
-					const listApiConfig = await provider.providerSettingsManager.listConfig()
-					await updateGlobalState("listApiConfigMeta", listApiConfig)
+					await provider.handleProviderProfileSaved(message.text)
 				} catch (error) {
 					provider.log(
 						`Error save api configuration: ${JSON.stringify(error, Object.getOwnPropertyNames(error), 2)}`,
@@ -1765,12 +1780,8 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 					// Create a new configuration with the new name and old ID.
 					await provider.providerSettingsManager.saveConfig(newName, { ...message.apiConfiguration, id })
 
-					// Delete the old configuration.
 					await provider.providerSettingsManager.deleteConfig(oldName)
-
-					// Re-activate to update the global settings related to the
-					// currently activated provider profile.
-					await provider.activateProviderProfile({ name: newName })
+					await provider.handleProviderProfileRenamed(oldName, newName)
 				} catch (error) {
 					provider.log(
 						`Error rename api configuration: ${JSON.stringify(error, Object.getOwnPropertyNames(error), 2)}`,
@@ -1829,7 +1840,7 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 
 				try {
 					await provider.providerSettingsManager.deleteConfig(oldName)
-					await provider.activateProviderProfile({ name: newName })
+					await provider.handleProviderProfileDeleted(oldName, newName)
 				} catch (error) {
 					provider.log(
 						`Error delete api configuration: ${JSON.stringify(error, Object.getOwnPropertyNames(error), 2)}`,
@@ -1905,7 +1916,7 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 					// Update state after saving the mode
 					const customModes = await provider.customModesManager.getCustomModes()
 					await updateGlobalState("customModes", customModes)
-					await updateGlobalState("mode", message.modeConfig.slug)
+					await provider.setInstanceMode(message.modeConfig.slug, { seed: true })
 					await provider.postStateToWebview()
 				} catch (error) {
 					// Error already shown to user by updateCustomMode
@@ -1975,8 +1986,7 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 					}
 				}
 
-				// Switch back to default mode after deletion
-				await updateGlobalState("mode", defaultModeSlug)
+				await provider.handleModeDeleted(message.slug)
 				await provider.postStateToWebview()
 			}
 			break
@@ -2165,7 +2175,8 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 			await vscode.workspace
 				.getConfiguration(Package.name)
 				.update("debug", message.bool ?? false, vscode.ConfigurationTarget.Global)
-			await provider.postStateToWebview()
+			// The flag lives in VS Code configuration, so the shared-change broadcast does not see it.
+			await provider.postStateToEveryView()
 			break
 		}
 		case "openAiCodexSignIn": {

@@ -17,6 +17,7 @@ describe("presentAssistantMessage - Unknown Tool Handling", () => {
 		// Create a mock Task with minimal properties needed for testing
 		mockTask = {
 			taskId: "test-task-id",
+			resolveTaskMode: (fallbackMode?: string) => fallbackMode ?? "code",
 			instanceId: "test-instance",
 			abort: false,
 			presentAssistantMessageLocked: false,

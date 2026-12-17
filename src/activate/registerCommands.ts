@@ -68,46 +68,54 @@ export const registerCommands = (options: RegisterCommandOptions) => {
 	}
 }
 
+async function startNewTaskIn(target: ClineProvider | undefined, outputChannel: vscode.OutputChannel) {
+	if (!target) {
+		outputChannel.appendLine("Cannot find any visible Roo Code instances.")
+		return
+	}
+
+	await target.removeClineFromStack()
+	await target.refreshWorkspace()
+	await target.postMessageToWebview({ type: "action", action: "chatButtonClicked" })
+	// Focus after the view switches.
+	await target.postMessageToWebview({ type: "action", action: "focusInput" })
+}
+
+function openSettingsIn(target: ClineProvider | undefined, outputChannel: vscode.OutputChannel) {
+	if (!target) {
+		outputChannel.appendLine("Cannot find any visible Roo Code instances.")
+		return
+	}
+
+	target.postMessageToWebview({ type: "action", action: "settingsButtonClicked" })
+	// Post visibility to ensure scrolling.
+	target.postMessageToWebview({ type: "action", action: "didBecomeVisible" })
+}
+
+function openHistoryIn(target: ClineProvider | undefined, outputChannel: vscode.OutputChannel) {
+	if (!target) {
+		outputChannel.appendLine("Cannot find any visible Roo Code instances.")
+		return
+	}
+
+	target.postMessageToWebview({ type: "action", action: "historyButtonClicked" })
+}
+
 const getCommandsMap = ({ context, outputChannel, provider }: RegisterCommandOptions): Record<CommandId, any> => ({
 	activationCompleted: () => {},
-	plusButtonClicked: async () => {
-		const visibleProvider = getVisibleProviderOrLog(outputChannel)
-
-		if (!visibleProvider) {
-			return
-		}
-
-		await visibleProvider.removeClineFromStack()
-		await visibleProvider.refreshWorkspace()
-		await visibleProvider.postMessageToWebview({ type: "action", action: "chatButtonClicked" })
-		// Send focusInput action immediately after chatButtonClicked
-		// This ensures the focus happens after the view has switched
-		await visibleProvider.postMessageToWebview({ type: "action", action: "focusInput" })
-	},
+	plusButtonClicked: () => startNewTaskIn(ClineProvider.getVisibleInstance(), outputChannel),
+	sidebarPlusButtonClicked: () => startNewTaskIn(ClineProvider.getInstanceForLocation("sidebar"), outputChannel),
+	editorPlusButtonClicked: () => startNewTaskIn(ClineProvider.getInstanceForLocation("editor"), outputChannel),
 	popoutButtonClicked: () => {
 		return openClineInNewTab({ context, outputChannel })
 	},
 	openInNewTab: () => openClineInNewTab({ context, outputChannel }),
-	settingsButtonClicked: () => {
-		const visibleProvider = getVisibleProviderOrLog(outputChannel)
-
-		if (!visibleProvider) {
-			return
-		}
-
-		visibleProvider.postMessageToWebview({ type: "action", action: "settingsButtonClicked" })
-		// Also explicitly post the visibility message to trigger scroll reliably
-		visibleProvider.postMessageToWebview({ type: "action", action: "didBecomeVisible" })
-	},
-	historyButtonClicked: () => {
-		const visibleProvider = getVisibleProviderOrLog(outputChannel)
-
-		if (!visibleProvider) {
-			return
-		}
-
-		visibleProvider.postMessageToWebview({ type: "action", action: "historyButtonClicked" })
-	},
+	settingsButtonClicked: () => openSettingsIn(ClineProvider.getVisibleInstance(), outputChannel),
+	sidebarSettingsButtonClicked: () => openSettingsIn(ClineProvider.getInstanceForLocation("sidebar"), outputChannel),
+	editorSettingsButtonClicked: () => openSettingsIn(ClineProvider.getInstanceForLocation("editor"), outputChannel),
+	historyButtonClicked: () => openHistoryIn(ClineProvider.getVisibleInstance(), outputChannel),
+	sidebarHistoryButtonClicked: () => openHistoryIn(ClineProvider.getInstanceForLocation("sidebar"), outputChannel),
+	editorHistoryButtonClicked: () => openHistoryIn(ClineProvider.getInstanceForLocation("editor"), outputChannel),
 	newTask: handleNewTask,
 	setCustomStoragePath: async () => {
 		const { promptForCustomStoragePath } = await import("../utils/storage")

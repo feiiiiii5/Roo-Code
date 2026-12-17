@@ -81,6 +81,36 @@
 				"icon": "$(history)"
 			},
 			{
+				"command": "roo-cline.sidebarPlusButtonClicked",
+				"title": "%command.newTask.title%",
+				"icon": "$(edit)"
+			},
+			{
+				"command": "roo-cline.editorPlusButtonClicked",
+				"title": "%command.newTask.title%",
+				"icon": "$(edit)"
+			},
+			{
+				"command": "roo-cline.sidebarHistoryButtonClicked",
+				"title": "%command.history.title%",
+				"icon": "$(history)"
+			},
+			{
+				"command": "roo-cline.editorHistoryButtonClicked",
+				"title": "%command.history.title%",
+				"icon": "$(history)"
+			},
+			{
+				"command": "roo-cline.sidebarSettingsButtonClicked",
+				"title": "%command.settings.title%",
+				"icon": "$(settings-gear)"
+			},
+			{
+				"command": "roo-cline.editorSettingsButtonClicked",
+				"title": "%command.settings.title%",
+				"icon": "$(settings-gear)"
+			},
+			{
 				"command": "roo-cline.popoutButtonClicked",
 				"title": "%command.openInEditor.title%",
 				"icon": "$(link-external)"
@@ -162,6 +192,32 @@
 			}
 		],
 		"menus": {
+			"commandPalette": [
+				{
+					"command": "roo-cline.sidebarPlusButtonClicked",
+					"when": "false"
+				},
+				{
+					"command": "roo-cline.editorPlusButtonClicked",
+					"when": "false"
+				},
+				{
+					"command": "roo-cline.sidebarHistoryButtonClicked",
+					"when": "false"
+				},
+				{
+					"command": "roo-cline.editorHistoryButtonClicked",
+					"when": "false"
+				},
+				{
+					"command": "roo-cline.sidebarSettingsButtonClicked",
+					"when": "false"
+				},
+				{
+					"command": "roo-cline.editorSettingsButtonClicked",
+					"when": "false"
+				}
+			],
 			"editor/context": [
 				{
 					"submenu": "roo-cline.contextMenu",
@@ -204,17 +260,17 @@
 			],
 			"view/title": [
 				{
-					"command": "roo-cline.plusButtonClicked",
+					"command": "roo-cline.sidebarPlusButtonClicked",
 					"group": "navigation@1",
 					"when": "view == roo-cline.SidebarProvider"
 				},
 				{
-					"command": "roo-cline.settingsButtonClicked",
+					"command": "roo-cline.sidebarSettingsButtonClicked",
 					"group": "navigation@2",
 					"when": "view == roo-cline.SidebarProvider"
 				},
 				{
-					"command": "roo-cline.historyButtonClicked",
+					"command": "roo-cline.sidebarHistoryButtonClicked",
 					"group": "overflow@1",
 					"when": "view == roo-cline.SidebarProvider"
 				},
@@ -226,17 +282,17 @@
 			],
 			"editor/title": [
 				{
-					"command": "roo-cline.plusButtonClicked",
+					"command": "roo-cline.editorPlusButtonClicked",
 					"group": "navigation@1",
 					"when": "activeWebviewPanelId == roo-cline.TabPanelProvider"
 				},
 				{
-					"command": "roo-cline.settingsButtonClicked",
+					"command": "roo-cline.editorSettingsButtonClicked",
 					"group": "navigation@2",
 					"when": "activeWebviewPanelId == roo-cline.TabPanelProvider"
 				},
 				{
-					"command": "roo-cline.historyButtonClicked",
+					"command": "roo-cline.editorHistoryButtonClicked",
 					"group": "overflow@1",
 					"when": "activeWebviewPanelId == roo-cline.TabPanelProvider"
 				},

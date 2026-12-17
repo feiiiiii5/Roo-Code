@@ -606,6 +606,8 @@ describe("Cline", () => {
 				customModePrompts: { ask: { customInstructions: "saved mode" } },
 				language: "fr",
 			})
+			// The task's own mode drives its prompt (multi-instance D3).
+			;(task as any)._taskMode = "ask"
 			const failures: InstructionFailureCollector = []
 			expect(await task["getSystemPrompt"](failures)).toBe("current prompt")
 			const argumentsPassed = systemSpy.mock.calls[0]
@@ -3097,5 +3099,27 @@ describe("pushToolResultToUserContent", () => {
 		expect(task.userMessageContent[0].type).toBe("text")
 		expect(task.userMessageContent[1].type).toBe("image")
 		expect(task.userMessageContent[2]).toEqual(toolResult)
+	})
+})
+
+describe("multi-instance task profile and mode (FR2, FR4)", () => {
+	const viewState = (name: string) => ({
+		currentApiConfigName: name,
+		listApiConfigMeta: [
+			{ name: "a", id: "id-a" },
+			{ name: "b", id: "id-b" },
+		],
+	})
+
+	it("records the cost and threshold profile of the task's own view", () => {
+		const getCurrentProfileId = (Task.prototype as any).getCurrentProfileId
+		expect(getCurrentProfileId.call({}, viewState("a"))).toBe("id-a")
+		expect(getCurrentProfileId.call({}, viewState("b"))).toBe("id-b")
+	})
+
+	it("uses the task's own mode over the view's later switch", () => {
+		const resolveTaskMode = Task.prototype.resolveTaskMode
+		expect(resolveTaskMode.call({ _taskMode: "code" } as any, "architect")).toBe("code")
+		expect(resolveTaskMode.call({ _taskMode: undefined } as any, "architect")).toBe("architect")
 	})
 })

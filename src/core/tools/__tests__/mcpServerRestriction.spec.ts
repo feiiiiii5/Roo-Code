@@ -26,6 +26,7 @@ function makeTask(state: any): Task {
 		consecutiveMistakeCount: 0,
 		didToolFailInCurrentTurn: false,
 		recordToolError: vi.fn(),
+		resolveTaskMode: (fallbackMode?: string) => fallbackMode ?? "code",
 	} as unknown as Task
 }
 

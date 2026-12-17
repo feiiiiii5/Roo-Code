@@ -296,6 +296,18 @@ vi.mock("../diff/strategies/multi-search-replace", () => ({
 	})),
 }))
 
+const createdProviders: ClineProvider[] = []
+
+function createTestProvider(...args: ConstructorParameters<typeof ClineProvider>) {
+	const provider = new ClineProvider(...args)
+	createdProviders.push(provider)
+	return provider
+}
+
+afterEach(async () => {
+	await Promise.all(createdProviders.splice(0).map((provider) => provider.dispose()))
+})
+
 afterAll(() => {
 	vi.restoreAllMocks()
 })
@@ -409,7 +421,7 @@ describe("ClineProvider", () => {
 			onDidChangeVisibility: vi.fn().mockImplementation(() => ({ dispose: vi.fn() })),
 		} as unknown as vscode.WebviewView
 
-		provider = new ClineProvider(mockContext, mockOutputChannel, "sidebar", new ContextProxy(mockContext))
+		provider = createTestProvider(mockContext, mockOutputChannel, "sidebar", new ContextProxy(mockContext))
 
 		defaultTaskOptions = {
 			provider,
@@ -459,7 +471,9 @@ describe("ClineProvider", () => {
 				const postMessage = vi.spyOn(provider, "postMessageToWebview").mockResolvedValue(undefined)
 				const log = vi.spyOn(provider, "log")
 				const condenseContext = vi.fn().mockRejectedValue(error)
-				provider["clineStack"] = [{ taskId: "selected-task", condenseContext } as unknown as Task]
+				provider["clineStack"] = [
+					{ taskId: "selected-task", condenseContext, emit: vi.fn(), abortTask: vi.fn() } as unknown as Task,
+				]
 
 				await provider.condenseTaskContext("selected-task")
 
@@ -486,7 +500,15 @@ describe("ClineProvider", () => {
 					clineMessages.push({ ts: 1, type: "say", say: "condense_context_error", text: "API failed" })
 				}
 			})
-			provider["clineStack"] = [{ taskId: "selected-task", condenseContext, clineMessages } as unknown as Task]
+			provider["clineStack"] = [
+				{
+					taskId: "selected-task",
+					condenseContext,
+					clineMessages,
+					emit: vi.fn(),
+					abortTask: vi.fn(),
+				} as unknown as Task,
+			]
 
 			await provider.condenseTaskContext("selected-task")
 
@@ -552,7 +574,7 @@ describe("ClineProvider", () => {
 	})
 
 	test("resolveWebviewView sets up webview correctly in development mode even if local server is not running", async () => {
-		provider = new ClineProvider(
+		provider = createTestProvider(
 			{ ...mockContext, extensionMode: vscode.ExtensionMode.Development },
 			mockOutputChannel,
 			"sidebar",
@@ -1190,7 +1212,7 @@ describe("ClineProvider", () => {
 		} as unknown as vscode.ExtensionContext
 
 		// Create new provider with updated mock context
-		provider = new ClineProvider(mockContext, mockOutputChannel, "sidebar", new ContextProxy(mockContext))
+		provider = createTestProvider(mockContext, mockOutputChannel, "sidebar", new ContextProxy(mockContext))
 		await provider.resolveWebviewView(mockWebviewView)
 		const messageHandler = (mockWebviewView.webview.onDidReceiveMessage as any).mock.calls[0][0]
 
@@ -1573,7 +1595,8 @@ describe("ClineProvider", () => {
 				setModeConfig: vi.fn(),
 			} as any
 
-			// Mock the ContextProxy's getValue method to return the current config name
+			// The mode default is saved from this view's selected profile (multi-instance D4).
+			await provider.setInstanceApiConfig("current-config", undefined, { seed: false })
 			const contextProxy = (provider as any).contextProxy
 			const getValueSpy = vi.spyOn(contextProxy, "getValue")
 			getValueSpy.mockImplementation((key: any) => {
@@ -1652,8 +1675,9 @@ describe("ClineProvider", () => {
 			expect(mockCustomModesManager.getCustomModes).toHaveBeenCalled()
 			expect(getModeBySlug).toHaveBeenCalledWith("non-existent-mode", expect.any(Array))
 
-			// Verify fallback to default mode
-			expect(mockContext.globalState.update).toHaveBeenCalledWith("mode", "code")
+			// Verify fallback to default mode (a restore sets the view, not the seed)
+			expect(provider.getInstanceSelection().mode).toBe("code")
+			expect(mockContext.globalState.update).not.toHaveBeenCalledWith("mode", "code")
 			expect(logSpy).toHaveBeenCalledWith(
 				"Mode 'non-existent-mode' from history no longer exists. Falling back to default mode 'code'.",
 			)
@@ -1721,8 +1745,9 @@ describe("ClineProvider", () => {
 			expect(mockCustomModesManager.getCustomModes).toHaveBeenCalled()
 			expect(getModeBySlug).toHaveBeenCalledWith("custom-mode", expect.any(Array))
 
-			// Verify mode was preserved
-			expect(mockContext.globalState.update).toHaveBeenCalledWith("mode", "custom-mode")
+			// Verify mode was preserved (a restore sets the view, not the seed)
+			expect(provider.getInstanceSelection().mode).toBe("custom-mode")
+			expect(mockContext.globalState.update).not.toHaveBeenCalledWith("mode", "custom-mode")
 			expect(logSpy).not.toHaveBeenCalledWith(expect.stringContaining("no longer exists"))
 
 			// Verify history item mode was not changed
@@ -1769,8 +1794,9 @@ describe("ClineProvider", () => {
 			// Initialize with history item
 			await provider.createTaskWithHistoryItem(historyItem)
 
-			// Verify mode was preserved
-			expect(mockContext.globalState.update).toHaveBeenCalledWith("mode", "architect")
+			// Verify mode was preserved (a restore sets the view, not the seed)
+			expect(provider.getInstanceSelection().mode).toBe("architect")
+			expect(mockContext.globalState.update).not.toHaveBeenCalledWith("mode", "architect")
 
 			// Verify history item mode was not changed
 			expect(historyItem.mode).toBe("architect")
@@ -2131,7 +2157,7 @@ describe("Project MCP Settings", () => {
 			onDidChangeVisibility: vi.fn(),
 		} as unknown as vscode.WebviewView
 
-		provider = new ClineProvider(mockContext, mockOutputChannel, "sidebar", new ContextProxy(mockContext))
+		provider = createTestProvider(mockContext, mockOutputChannel, "sidebar", new ContextProxy(mockContext))
 	})
 
 	test.skip("handles openProjectMcpSettings message", async () => {
@@ -2244,7 +2270,7 @@ describe.skip("ContextProxy integration", () => {
 
 		mockOutputChannel = { appendLine: vi.fn() } as unknown as vscode.OutputChannel
 		mockContextProxy = new ContextProxy(mockContext)
-		provider = new ClineProvider(mockContext, mockOutputChannel, "sidebar", mockContextProxy)
+		provider = createTestProvider(mockContext, mockOutputChannel, "sidebar", mockContextProxy)
 	})
 
 	test("updateGlobalState uses contextProxy", async () => {
@@ -2339,7 +2365,7 @@ describe("ClineProvider - Router Models", () => {
 			onDidChangeVisibility: vi.fn().mockImplementation(() => ({ dispose: vi.fn() })),
 		} as unknown as vscode.WebviewView
 
-		provider = new ClineProvider(mockContext, mockOutputChannel, "sidebar", new ContextProxy(mockContext))
+		provider = createTestProvider(mockContext, mockOutputChannel, "sidebar", new ContextProxy(mockContext))
 	})
 
 	test("handles requestRouterModels with successful responses", async () => {
@@ -2643,7 +2669,7 @@ describe("ClineProvider - Comprehensive Edit/Delete Edge Cases", () => {
 		} as unknown as vscode.WebviewView
 
 		vi.mocked(filesystem.readFile).mockResolvedValue("[]")
-		provider = new ClineProvider(mockContext, mockOutputChannel, "sidebar", new ContextProxy(mockContext))
+		provider = createTestProvider(mockContext, mockOutputChannel, "sidebar", new ContextProxy(mockContext))
 		provider.guardSessionEdit = vi.fn().mockResolvedValue(true)
 
 		defaultTaskOptions = {

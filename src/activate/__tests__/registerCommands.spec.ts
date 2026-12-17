@@ -1,3 +1,5 @@
+import * as fs from "fs"
+import * as path from "path"
 import type { Mock } from "vitest"
 import * as vscode from "vscode"
 import { ClineProvider } from "../../core/webview/ClineProvider"
@@ -63,5 +65,38 @@ describe("getVisibleProviderOrLog", () => {
 
 		expect(result).toBeUndefined()
 		expect(mockOutputChannel.appendLine).toHaveBeenCalledWith("Cannot find any visible Roo Code instances.")
+	})
+})
+
+describe("title-bar command contributions (FR9)", () => {
+	const manifest = JSON.parse(fs.readFileSync(path.resolve(__dirname, "../../package.json"), "utf8"))
+	const menuItems = (menu: string) => manifest.contributes.menus[menu] as Array<{ command: string; when?: string }>
+
+	it.each([
+		["view/title", "sidebar"],
+		["editor/title", "editor"],
+	])("%s uses the %s-specific New Task, History and Settings commands", (menu, location) => {
+		const commands = menuItems(menu).map((item) => item.command)
+		expect(commands).toContain(`roo-cline.${location}PlusButtonClicked`)
+		expect(commands).toContain(`roo-cline.${location}HistoryButtonClicked`)
+		expect(commands).toContain(`roo-cline.${location}SettingsButtonClicked`)
+		expect(commands).not.toContain("roo-cline.plusButtonClicked")
+		expect(commands).not.toContain("roo-cline.historyButtonClicked")
+		expect(commands).not.toContain("roo-cline.settingsButtonClicked")
+	})
+
+	it("location-specific commands are declared and hidden from the palette", () => {
+		const declared = manifest.contributes.commands.map((command: { command: string }) => command.command)
+		const hidden = menuItems("commandPalette")
+		for (const location of ["sidebar", "editor"]) {
+			for (const action of ["Plus", "History", "Settings"]) {
+				const id = `roo-cline.${location}${action}ButtonClicked`
+				expect(declared).toContain(id)
+				expect(hidden).toContainEqual({ command: id, when: "false" })
+			}
+		}
+		expect(declared).toContain("roo-cline.plusButtonClicked")
+		expect(declared).toContain("roo-cline.historyButtonClicked")
+		expect(declared).toContain("roo-cline.settingsButtonClicked")
 	})
 })
