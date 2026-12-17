@@ -21,6 +21,7 @@ describe("runSlashCommandTool", () => {
 		mockTask = {
 			consecutiveMistakeCount: 0,
 			recordToolError: vi.fn(),
+			resolveTaskMode: (fallbackMode?: string) => fallbackMode ?? "code",
 			sayAndCreateMissingParamError: vi.fn().mockResolvedValue("Missing parameter error"),
 			ask: vi.fn().mockResolvedValue({}),
 			cwd: "/test/project",

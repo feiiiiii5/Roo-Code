@@ -28,6 +28,24 @@ type RooCodeSettingsKey = keyof RooCodeSettings
 
 const PASS_THROUGH_STATE_KEYS = ["taskHistory"]
 
+// Per-view seeds and the flat provider-settings copy never re-render other views (design D5).
+const NON_BROADCAST_KEYS = new Set<string>([
+	"mode",
+	"currentApiConfigName",
+	"autoApprovalEnabled",
+	"alwaysAllowReadOnly",
+	"alwaysAllowWrite",
+	"alwaysAllowMcp",
+	"alwaysAllowModeSwitch",
+	"alwaysAllowSubtasks",
+	"alwaysAllowExecute",
+	"alwaysAllowFollowupQuestions",
+	"alwaysAllowReadOnlyOutsideWorkspace",
+	"alwaysAllowWriteOutsideWorkspace",
+	"alwaysAllowWriteProtected",
+	...PROVIDER_SETTINGS_KEYS,
+])
+
 export const isPassThroughStateKey = (key: string) => PASS_THROUGH_STATE_KEYS.includes(key)
 
 const globalSettingsExportSchema = globalSettingsSchema.omit({
@@ -42,6 +60,34 @@ export class ContextProxy {
 	private stateCache: GlobalState
 	private secretCache: SecretState
 	private _isInitialized = false
+	private sharedChangeListeners = new Set<(keys: string[]) => void>()
+	private pendingSharedKeys = new Set<string>()
+	private sharedNotifyScheduled = false
+
+	/** Fires after a shared (non per-view) key is written; returns a disposable. */
+	public onDidChangeShared(listener: (keys: string[]) => void): { dispose(): void } {
+		this.sharedChangeListeners.add(listener)
+		return { dispose: () => this.sharedChangeListeners.delete(listener) }
+	}
+
+	private noteSharedChange(key: string) {
+		this.pendingSharedKeys.add(key)
+		if (this.sharedNotifyScheduled) return
+		this.sharedNotifyScheduled = true
+		// Batch a multi-key save into one notification.
+		queueMicrotask(() => {
+			this.sharedNotifyScheduled = false
+			const keys = Array.from(this.pendingSharedKeys)
+			this.pendingSharedKeys.clear()
+			for (const listener of this.sharedChangeListeners) {
+				try {
+					listener(keys)
+				} catch (error) {
+					logger.error(`[ContextProxy] shared-change listener failed: ${String(error)}`)
+				}
+			}
+		})
+	}
 
 	constructor(context: vscode.ExtensionContext) {
 		this.originalContext = context
@@ -492,9 +538,13 @@ export class ContextProxy {
 	 */
 
 	public async setValue<K extends RooCodeSettingsKey>(key: K, value: RooCodeSettings[K]) {
-		return isSecretStateKey(key)
-			? this.storeSecret(key as SecretStateKey, value as string)
-			: this.updateGlobalState(key as GlobalStateKey, value)
+		const broadcasts = !NON_BROADCAST_KEYS.has(key) && !isPassThroughStateKey(key)
+		const unchanged = broadcasts && JSON.stringify(this.getValue(key)) === JSON.stringify(value)
+		const result = isSecretStateKey(key)
+			? await this.storeSecret(key as SecretStateKey, value as string)
+			: await this.updateGlobalState(key as GlobalStateKey, value)
+		if (broadcasts && !unchanged) this.noteSharedChange(key)
+		return result
 	}
 
 	public getValue<K extends RooCodeSettingsKey>(key: K): RooCodeSettings[K] {

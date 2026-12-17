@@ -11,8 +11,6 @@ interface UpdateTodoListParams {
 	todos: string
 }
 
-let approvedTodoList: TodoItem[] | undefined = undefined
-
 export class UpdateTodoListTool extends BaseTool<"update_todo_list"> {
 	readonly name = "update_todo_list" as const
 
@@ -53,13 +51,14 @@ export class UpdateTodoListTool extends BaseTool<"update_todo_list"> {
 				todos: normalizedTodos,
 			})
 
-			approvedTodoList = cloneDeep(normalizedTodos)
+			task.approvedTodoList = cloneDeep(normalizedTodos)
 			const didApprove = await askApproval("tool", approvalMsg)
 			if (!didApprove) {
 				pushToolResult("User declined to update the todoList.")
 				return
 			}
 
+			const approvedTodoList = task.approvedTodoList
 			const isTodoListChanged =
 				approvedTodoList !== undefined && JSON.stringify(normalizedTodos) !== JSON.stringify(approvedTodoList)
 			if (isTodoListChanged) {
@@ -201,8 +200,8 @@ export function parseMarkdownChecklist(md: string): TodoItem[] {
 	return todos
 }
 
-export function setPendingTodoList(todos: TodoItem[]) {
-	approvedTodoList = todos
+export function setPendingTodoList(task: Task, todos: TodoItem[]) {
+	task.approvedTodoList = todos
 }
 
 function validateTodos(todos: any[]): { valid: boolean; error?: string } {

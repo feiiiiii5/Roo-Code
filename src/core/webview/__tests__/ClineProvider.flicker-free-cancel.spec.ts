@@ -110,6 +110,7 @@ describe("ClineProvider flicker-free cancel", () => {
 			getValues: vi.fn().mockReturnValue({}),
 			getValue: vi.fn().mockReturnValue(undefined),
 			setValue: vi.fn().mockResolvedValue(undefined),
+			onDidChangeShared: vi.fn().mockReturnValue({ dispose: vi.fn() }),
 			getProviderSettings: vi.fn().mockReturnValue(mockApiConfig),
 			extensionUri: mockContext.extensionUri,
 			globalStorageUri: mockContext.globalStorageUri,

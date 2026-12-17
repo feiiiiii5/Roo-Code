@@ -115,6 +115,159 @@ export const sectionNames = [
 
 export type SectionName = (typeof sectionNames)[number]
 
+type SettingsSnapshot = Partial<ExtensionStateContextType>
+
+// Values sent by "updateSettings"; also used to diff against the baseline so only edited keys are sent.
+export function buildUpdatedSettings(state: SettingsSnapshot): Record<string, unknown> {
+	return {
+		language: state.language,
+		alwaysAllowReadOnly: state.alwaysAllowReadOnly ?? undefined,
+		alwaysAllowReadOnlyOutsideWorkspace: state.alwaysAllowReadOnlyOutsideWorkspace ?? undefined,
+		alwaysAllowWrite: state.alwaysAllowWrite ?? undefined,
+		alwaysAllowWriteOutsideWorkspace: state.alwaysAllowWriteOutsideWorkspace ?? undefined,
+		alwaysAllowWriteProtected: state.alwaysAllowWriteProtected ?? undefined,
+		alwaysAllowExecute: state.alwaysAllowExecute ?? undefined,
+		alwaysAllowMcp: state.alwaysAllowMcp,
+		alwaysAllowModeSwitch: state.alwaysAllowModeSwitch,
+		allowedCommands: state.allowedCommands ?? [],
+		deniedCommands: state.deniedCommands ?? [],
+		// `null`, not `undefined`: JSON.stringify drops undefined on the way to the extension host.
+		allowedMaxRequests: state.allowedMaxRequests ?? null,
+		allowedMaxCost: state.allowedMaxCost ?? null,
+		autoCondenseContext: state.autoCondenseContext,
+		autoCondenseContextPercent: state.autoCondenseContextPercent,
+		soundEnabled: state.soundEnabled ?? true,
+		soundVolume: state.soundVolume ?? 0.5,
+		ttsEnabled: state.ttsEnabled,
+		ttsSpeed: state.ttsSpeed,
+		enableCheckpoints: state.enableCheckpoints ?? false,
+		checkpointTimeout: state.checkpointTimeout ?? DEFAULT_CHECKPOINT_TIMEOUT_SECONDS,
+		writeDelayMs: state.writeDelayMs,
+		terminalShellIntegrationTimeout: state.terminalShellIntegrationTimeout ?? 30_000,
+		terminalShellIntegrationDisabled: state.terminalShellIntegrationDisabled,
+		terminalCommandDelay: state.terminalCommandDelay,
+		terminalPowershellCounter: state.terminalPowershellCounter,
+		terminalZshClearEolMark: state.terminalZshClearEolMark,
+		terminalZshOhMy: state.terminalZshOhMy,
+		terminalZshP10k: state.terminalZshP10k,
+		terminalZdotdir: state.terminalZdotdir,
+		terminalOutputPreviewSize: state.terminalOutputPreviewSize ?? "medium",
+		mcpEnabled: state.mcpEnabled,
+		maxOpenTabsContext: Math.min(Math.max(0, state.maxOpenTabsContext ?? 20), 500),
+		maxWorkspaceFiles: Math.min(Math.max(0, state.maxWorkspaceFiles ?? 200), 500),
+		showRooIgnoredFiles: state.showRooIgnoredFiles ?? true,
+		enableSubfolderRules: state.enableSubfolderRules ?? false,
+		maxImageFileSize: state.maxImageFileSize ?? 5,
+		maxTotalImageSize: state.maxTotalImageSize ?? 20,
+		includeDiagnosticMessages:
+			state.includeDiagnosticMessages !== undefined ? state.includeDiagnosticMessages : true,
+		maxDiagnosticMessages: state.maxDiagnosticMessages ?? 50,
+		alwaysAllowSubtasks: state.alwaysAllowSubtasks,
+		alwaysAllowFollowupQuestions: state.alwaysAllowFollowupQuestions ?? false,
+		followupAutoApproveTimeoutMs: state.followupAutoApproveTimeoutMs,
+		includeTaskHistoryInEnhance: state.includeTaskHistoryInEnhance ?? true,
+		reasoningBlockCollapsed: state.reasoningBlockCollapsed ?? true,
+		enterBehavior: state.enterBehavior ?? "send",
+		includeCurrentTime: state.includeCurrentTime ?? true,
+		includeCurrentCost: state.includeCurrentCost ?? true,
+		maxGitStatusFiles: state.maxGitStatusFiles ?? 0,
+		profileThresholds: state.profileThresholds,
+		imageGenerationProvider: state.imageGenerationProvider,
+		openRouterImageApiKey: state.openRouterImageApiKey,
+		openRouterImageGenerationSelectedModel: state.openRouterImageGenerationSelectedModel,
+		experiments: state.experiments,
+		customSupportPrompts: state.customSupportPrompts,
+	}
+}
+
+const mergeableSettingKeys = [...Object.keys(buildUpdatedSettings({})), "apiConfiguration", "debug"]
+
+const isSameValue = (left: unknown, right: unknown) => left === right || JSON.stringify(left) === JSON.stringify(right)
+
+/** Saved values not yet echoed back by the extension; older re-posts must not revert them. */
+export type PendingSaves = { settings: Record<string, unknown>; profile: Record<string, unknown> }
+
+const emptyFieldSet: ReadonlySet<string> = new Set()
+
+// One save yields a few state posts (settings, profile, broadcast).
+const PENDING_SAVE_REPOSTS = 4
+
+/** Keys whose re-posted value differs from the baseline, skipping keys whose own save is still in flight. */
+function getChangedKeys(baseline: SettingsSnapshot, incoming: SettingsSnapshot, pending?: PendingSaves): string[] {
+	return mergeableSettingKeys.filter((key) => {
+		const incomingValue = (incoming as Record<string, unknown>)[key]
+		if (isSameValue(incomingValue, (baseline as Record<string, unknown>)[key])) return false
+		return !(pending && key in pending.settings && !isSameValue(pending.settings[key], incomingValue))
+	})
+}
+
+/** Only re-posts that change a key without a pending save count toward expiry. */
+export function countsTowardPendingExpiry(
+	baseline: SettingsSnapshot,
+	incoming: SettingsSnapshot,
+	pending: PendingSaves,
+): boolean {
+	const profilePending = Object.keys(pending.profile).length > 0
+	return mergeableSettingKeys.some((key) => {
+		if (key in pending.settings || (key === "apiConfiguration" && profilePending)) return false
+		return !isSameValue((incoming as Record<string, unknown>)[key], (baseline as Record<string, unknown>)[key])
+	})
+}
+
+/**
+ * Merges posted state without side effects (FR10, FR11).
+ * Takes shared values if the buffer matches the baseline. Takes profile fields unless
+ * edited by the user or still saving; automatic syncs do not block updates.
+ */
+export function mergeUneditedSettings<T extends SettingsSnapshot>(
+	cached: T,
+	baseline: SettingsSnapshot,
+	incoming: SettingsSnapshot,
+	protectedProfileFields: ReadonlySet<string> = emptyFieldSet,
+	pending?: PendingSaves,
+): { cached: T; baseline: SettingsSnapshot } {
+	const changedKeys = getChangedKeys(baseline, incoming, pending)
+	if (changedKeys.length === 0) return { cached, baseline }
+	const nextCached: Record<string, unknown> = { ...cached }
+	const nextBaseline: Record<string, unknown> = { ...baseline }
+	for (const key of changedKeys) {
+		const incomingValue = (incoming as Record<string, unknown>)[key]
+		nextBaseline[key] = incomingValue
+		if (key === "apiConfiguration") {
+			const cachedProfile = (cached.apiConfiguration ?? {}) as Record<string, unknown>
+			const keptFields = Object.fromEntries(
+				Object.entries(cachedProfile).filter(([field]) => protectedProfileFields.has(field)),
+			)
+			nextCached[key] = { ...((incomingValue as object) ?? {}), ...keptFields }
+		} else if (isSameValue((cached as Record<string, unknown>)[key], (baseline as Record<string, unknown>)[key])) {
+			nextCached[key] = incomingValue
+		}
+	}
+	return { cached: nextCached as T, baseline: nextBaseline }
+}
+
+/** Drops in-flight saves that the re-posted state now confirms. */
+export function settlePendingSaves(pending: PendingSaves, incoming: SettingsSnapshot): PendingSaves {
+	const incomingProfile = (incoming.apiConfiguration ?? {}) as Record<string, unknown>
+	const unsettled = (values: Record<string, unknown>, source: Record<string, unknown>) =>
+		Object.fromEntries(Object.entries(values).filter(([key, value]) => !isSameValue(value, source[key])))
+	return {
+		settings: unsettled(pending.settings, incoming as Record<string, unknown>),
+		profile: unsettled(pending.profile, incomingProfile),
+	}
+}
+
+/** Keys whose value differs from the snapshot taken when editing began (multi-instance D6). */
+export function getDirtySettings(edited: SettingsSnapshot, baseline: SettingsSnapshot): Record<string, unknown> {
+	const editedSettings = buildUpdatedSettings(edited)
+	const baselineSettings = buildUpdatedSettings(baseline)
+	return Object.fromEntries(
+		Object.entries(editedSettings).filter(
+			([key, value]) => JSON.stringify(value) !== JSON.stringify(baselineSettings[key]),
+		),
+	)
+}
+
 type SettingsViewProps = {
 	onDone: () => void
 	targetSection?: string
@@ -144,6 +297,17 @@ const SettingsView = forwardRef<SettingsViewRef, SettingsViewProps>(({ onDone, t
 	const confirmDialogHandler = useRef<() => void>()
 
 	const [cachedState, setCachedState] = useState(() => extensionState)
+	// Snapshot the edit started from; a save sends only keys changed against it.
+	const baselineState = useRef<SettingsSnapshot>(extensionState)
+	// Only user edits make the profile dirty; automatic field syncs must not.
+	const editedProfileFields = useRef(new Set<string>())
+	const pendingSaves = useRef<PendingSaves>({ settings: {}, profile: {} })
+	const pendingRepostsLeft = useRef(0)
+
+	const resetEditTracking = useCallback(() => {
+		editedProfileFields.current = new Set()
+		pendingSaves.current = { settings: {}, profile: {} }
+	}, [])
 
 	const {
 		alwaysAllowReadOnly,
@@ -167,7 +331,6 @@ const SettingsView = forwardRef<SettingsViewRef, SettingsViewProps>(({ onDone, t
 		experiments,
 		maxOpenTabsContext,
 		maxWorkspaceFiles,
-		mcpEnabled,
 		soundEnabled,
 		ttsEnabled,
 		ttsSpeed,
@@ -213,17 +376,49 @@ const SettingsView = forwardRef<SettingsViewRef, SettingsViewProps>(({ onDone, t
 		}
 
 		setCachedState((prevCachedState) => ({ ...prevCachedState, ...extensionState }))
+		baselineState.current = extensionState
+		resetEditTracking()
 		prevApiConfigName.current = currentApiConfigName
 		setChangeDetected(false)
-	}, [currentApiConfigName, extensionState])
+	}, [currentApiConfigName, extensionState, resetEditTracking])
+
+	useEffect(() => {
+		// Keep ref reads and writes out of the updater: StrictMode calls it twice.
+		const previousBaseline = baselineState.current
+		const pending = pendingSaves.current
+		const protectedFields = new Set([...editedProfileFields.current, ...Object.keys(pending.profile)])
+		baselineState.current = mergeUneditedSettings(
+			previousBaseline,
+			previousBaseline,
+			extensionState,
+			protectedFields,
+			pending,
+		).baseline
+		// Streaming updates and partial echoes must not count, or the save expires before its echo.
+		if (countsTowardPendingExpiry(previousBaseline, extensionState, pending)) {
+			pendingRepostsLeft.current = Math.max(0, pendingRepostsLeft.current - 1)
+		}
+		// A rejected or rewritten save is never echoed; stop protecting it after a few re-posts.
+		pendingSaves.current =
+			pendingRepostsLeft.current === 0
+				? { settings: {}, profile: {} }
+				: settlePendingSaves(pending, extensionState)
+		setCachedState(
+			(previousCached) =>
+				mergeUneditedSettings(previousCached, previousBaseline, extensionState, protectedFields, pending)
+					.cached,
+		)
+	}, [extensionState])
 
 	// Bust the cache when settings are imported.
 	useEffect(() => {
 		if (settingsImportedAt) {
 			setCachedState((prevCachedState) => ({ ...prevCachedState, ...extensionState }))
+			baselineState.current = extensionState
+			resetEditTracking()
 			setChangeDetected(false)
 		}
-	}, [settingsImportedAt, extensionState])
+	}, [settingsImportedAt, extensionState, resetEditTracking])
 
 	const setCachedStateField: SetCachedStateField<keyof ExtensionStateContextType> = useCallback((field, value) => {
 		setCachedState((prevState) => {
@@ -243,32 +438,9 @@ const SettingsView = forwardRef<SettingsViewRef, SettingsViewProps>(({ onDone, t
 					return prevState
 				}
 
-				const previousValue = prevState.apiConfiguration?.[field]
-
-				// Helper to check if two values are semantically equal
-				const areValuesEqual = (a: any, b: any): boolean => {
-					if (a === b) return true
-					if (a == null && b == null) return true
-					if (typeof a !== typeof b) return false
-					if (typeof a === "object" && typeof b === "object") {
-						return JSON.stringify(a) === JSON.stringify(b)
-					}
-					return false
-				}
-
-				// Only skip change detection for automatic initialization (not user actions)
-				// This prevents the dirty state when the component initializes and auto-syncs values
-				const isInitialSync =
-					!isUserAction &&
-					(previousValue === undefined || previousValue === "" || previousValue === null) &&
-					value !== undefined &&
-					value !== "" &&
-					value !== null
-
-				// Also skip if it's an automatic sync with semantically equal values
-				const isAutomaticNoOpSync = !isUserAction && areValuesEqual(previousValue, value)
-
-				if (!isInitialSync && !isAutomaticNoOpSync) {
+				// Let newer saves from other views replace automatic adjustments (D12).
+				if (isUserAction) {
+					editedProfileFields.current.add(field)
 					setChangeDetected(true)
 				}
 				return { ...prevState, apiConfiguration: { ...prevState.apiConfiguration, [field]: value } }
@@ -347,75 +519,32 @@ const SettingsView = forwardRef<SettingsViewRef, SettingsViewProps>(({ onDone, t
 
 	const handleSubmit = () => {
 		if (isSettingValid) {
-			vscode.postMessage({
-				type: "updateSettings",
-				updatedSettings: {
-					language,
-					alwaysAllowReadOnly: alwaysAllowReadOnly ?? undefined,
-					alwaysAllowReadOnlyOutsideWorkspace: alwaysAllowReadOnlyOutsideWorkspace ?? undefined,
-					alwaysAllowWrite: alwaysAllowWrite ?? undefined,
-					alwaysAllowWriteOutsideWorkspace: alwaysAllowWriteOutsideWorkspace ?? undefined,
-					alwaysAllowWriteProtected: alwaysAllowWriteProtected ?? undefined,
-					alwaysAllowExecute: alwaysAllowExecute ?? undefined,
-					alwaysAllowMcp,
-					alwaysAllowModeSwitch,
-					allowedCommands: allowedCommands ?? [],
-					deniedCommands: deniedCommands ?? [],
-					// Note that we use `null` instead of `undefined` since `JSON.stringify`
-					// will omit `undefined` when serializing the object and passing it to the
-					// extension host. We may need to do the same for other nullable fields.
-					allowedMaxRequests: allowedMaxRequests ?? null,
-					allowedMaxCost: allowedMaxCost ?? null,
-					autoCondenseContext,
-					autoCondenseContextPercent,
-					soundEnabled: soundEnabled ?? true,
-					soundVolume: soundVolume ?? 0.5,
-					ttsEnabled,
-					ttsSpeed,
-					enableCheckpoints: enableCheckpoints ?? false,
-					checkpointTimeout: checkpointTimeout ?? DEFAULT_CHECKPOINT_TIMEOUT_SECONDS,
-					writeDelayMs,
-					terminalShellIntegrationTimeout: terminalShellIntegrationTimeout ?? 30_000,
-					terminalShellIntegrationDisabled,
-					terminalCommandDelay,
-					terminalPowershellCounter,
-					terminalZshClearEolMark,
-					terminalZshOhMy,
-					terminalZshP10k,
-					terminalZdotdir,
-					terminalOutputPreviewSize: terminalOutputPreviewSize ?? "medium",
-					mcpEnabled,
-					maxOpenTabsContext: Math.min(Math.max(0, maxOpenTabsContext ?? 20), 500),
-					maxWorkspaceFiles: Math.min(Math.max(0, maxWorkspaceFiles ?? 200), 500),
-					showRooIgnoredFiles: showRooIgnoredFiles ?? true,
-					enableSubfolderRules: enableSubfolderRules ?? false,
-					maxImageFileSize: maxImageFileSize ?? 5,
-					maxTotalImageSize: maxTotalImageSize ?? 20,
-					includeDiagnosticMessages:
-						includeDiagnosticMessages !== undefined ? includeDiagnosticMessages : true,
-					maxDiagnosticMessages: maxDiagnosticMessages ?? 50,
-					alwaysAllowSubtasks,
-					alwaysAllowFollowupQuestions: alwaysAllowFollowupQuestions ?? false,
-					followupAutoApproveTimeoutMs,
-					includeTaskHistoryInEnhance: includeTaskHistoryInEnhance ?? true,
-					reasoningBlockCollapsed: reasoningBlockCollapsed ?? true,
-					enterBehavior: enterBehavior ?? "send",
-					includeCurrentTime: includeCurrentTime ?? true,
-					includeCurrentCost: includeCurrentCost ?? true,
-					maxGitStatusFiles: maxGitStatusFiles ?? 0,
-					profileThresholds,
-					imageGenerationProvider,
-					openRouterImageApiKey,
-					openRouterImageGenerationSelectedModel,
-					experiments,
-					customSupportPrompts,
-				},
-			})
+			const debugEdited = cachedState.debug !== baselineState.current.debug
+			const dirtySettings = getDirtySettings(cachedState, baselineState.current)
+			vscode.postMessage({ type: "updateSettings", updatedSettings: dirtySettings })
+			const profileEdited = editedProfileFields.current.size > 0
+			// Protect automatic adjustments too: saving sends the whole profile.
+			const baselineProfile = (baselineState.current.apiConfiguration ?? {}) as Record<string, unknown>
+			const savedProfileFields = profileEdited
+				? Object.fromEntries(
+						Object.entries(apiConfiguration).filter(
+							([field, value]) => !isSameValue(value, baselineProfile[field]),
+						),
+					)
+				: {}
+			pendingSaves.current = {
+				settings: { ...pendingSaves.current.settings, ...dirtySettings },
+				profile: { ...pendingSaves.current.profile, ...savedProfileFields },
+			}
+			pendingRepostsLeft.current = PENDING_SAVE_REPOSTS
+			editedProfileFields.current = new Set()
+			baselineState.current = cachedState
 
-			// These have more complex logic so they aren't (yet) handled
-			// by the `updateSettings` message.
-			vscode.postMessage({ type: "upsertApiConfiguration", text: currentApiConfigName, apiConfiguration })
-			vscode.postMessage({ type: "debugSetting", bool: cachedState.debug })
+			// Skip unedited profiles so stale values cannot undo another view's save.
+			if (profileEdited) {
+				vscode.postMessage({ type: "upsertApiConfiguration", text: currentApiConfigName, apiConfiguration })
+			}
+			if (debugEdited) vscode.postMessage({ type: "debugSetting", bool: cachedState.debug })
 
 			setChangeDetected(false)
 		}
@@ -440,6 +569,8 @@ const SettingsView = forwardRef<SettingsViewRef, SettingsViewProps>(({ onDone, t
 			if (confirm) {
 				// Discard changes: Reset state and flag
 				setCachedState(extensionState) // Revert to original state
+				baselineState.current = extensionState
+				editedProfileFields.current = new Set()
 				setChangeDetected(false) // Reset change flag
 				confirmDialogHandler.current?.() // Execute the pending action (e.g., tab switch)
 			}

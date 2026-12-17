@@ -331,7 +331,7 @@ describe("ClineProvider - Lock API Config Across Modes", () => {
 			await provider.handleModeSwitch("architect")
 
 			expect(getModeConfigIdSpy).toHaveBeenCalledWith("architect")
-			expect(activateProviderProfileSpy).toHaveBeenCalledWith({ name: "architect-profile" })
+			expect(activateProviderProfileSpy).toHaveBeenCalledWith({ name: "architect-profile" }, { seed: true })
 		})
 	})
 })

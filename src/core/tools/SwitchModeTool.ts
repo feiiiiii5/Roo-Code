@@ -39,7 +39,8 @@ export class SwitchModeTool extends BaseTool<"switch_mode"> {
 			}
 
 			// Check if already in requested mode
-			const currentMode = (await task.providerRef.deref()?.getState())?.mode ?? defaultModeSlug
+			const viewMode = (await task.providerRef.deref()?.getState())?.mode
+			const currentMode = task.resolveTaskMode(viewMode)
 
 			if (currentMode === mode_slug) {
 				task.recordToolError("switch_mode")

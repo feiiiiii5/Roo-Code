@@ -319,7 +319,8 @@ export async function presentAssistantMessage(cline: Task) {
 
 			// Fetch state early so it's available for toolDescription and validation
 			const state = await cline.providerRef.deref()?.getState()
-			const { mode, customModes, experiments: stateExperiments, disabledTools } = state ?? {}
+			const { mode: viewMode, customModes, experiments: stateExperiments, disabledTools } = state ?? {}
+			const mode = cline.resolveTaskMode(viewMode)
 
 			const toolDescription = (): string => {
 				switch (block.name) {

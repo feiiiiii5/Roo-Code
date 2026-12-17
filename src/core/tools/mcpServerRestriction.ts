@@ -43,7 +43,7 @@ export async function getAllowedMcpServersForTask(task: Task): Promise<string[] 
 
 	try {
 		const state = await provider.getState()
-		const modeSlug = state?.mode ?? defaultModeSlug
+		const modeSlug = task.resolveTaskMode(state?.mode)
 		const modeConfig = getModeBySlug(modeSlug, state?.customModes)
 		return modeConfig?.allowedMcpServers
 	} catch {

@@ -346,10 +346,11 @@ describe("ClineProvider - Sticky Provider Profile", () => {
 		it("CR-22 switch during mode write prevents profile activation", async () => {
 			const session = setupRecovery()
 			const heldMode = deferred()
-			const original = provider.contextProxy.setValue.bind(provider.contextProxy)
-			vi.spyOn(provider.contextProxy, "setValue").mockImplementation(async (key, value) => {
-				if (key === "mode") await heldMode.promise
-				await original(key, value)
+			// Restores set the view's mode without writing the seed (multi-instance D2).
+			const original = provider.setInstanceMode.bind(provider)
+			vi.spyOn(provider, "setInstanceMode").mockImplementation(async (mode, options) => {
+				await heldMode.promise
+				await original(mode, options)
 			})
 			const recovery = provider.createTaskWithHistoryItem(history, { expectedSession: session })
 			await flush()
@@ -648,10 +649,11 @@ describe("ClineProvider - Sticky Provider Profile", () => {
 			async (writer) => {
 				const session = setupRecovery()
 				const heldWrite = deferred()
-				const original = provider.contextProxy.setProviderSettings.bind(provider.contextProxy)
-				vi.spyOn(provider.contextProxy, "setProviderSettings").mockImplementationOnce(async (settings) => {
+				// Restores write the view's profile, not the flat global settings (multi-instance D2, D11).
+				const original = provider.setInstanceApiConfig.bind(provider)
+				vi.spyOn(provider, "setInstanceApiConfig").mockImplementationOnce(async (name, settings, options) => {
 					await heldWrite.promise
-					await original(settings)
+					await original(name, settings, options)
 				})
 				const recovery = provider.createTaskWithHistoryItem(history, { expectedSession: session })
 				await flush()
@@ -1276,7 +1278,7 @@ describe("ClineProvider - Sticky Provider Profile", () => {
 		it("CR-22 task switch during profile writes changes neither task handler nor sticky", async () => {
 			const session = setupRecovery()
 			const heldWrite = deferred()
-			vi.spyOn(provider.contextProxy, "setProviderSettings").mockReturnValueOnce(heldWrite.promise)
+			vi.spyOn(provider, "setInstanceApiConfig").mockReturnValueOnce(heldWrite.promise as Promise<void>)
 			const resume = provider.createTaskWithHistoryItem(history, { expectedSession: session })
 			await flush()
 			const accepted = provider.getCurrentTask()!
