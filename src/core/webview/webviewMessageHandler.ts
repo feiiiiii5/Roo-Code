@@ -1,4 +1,5 @@
 import { safeWriteJson } from "../../utils/safeWriteJson"
+import { debugTiming } from "../../utils/debugTiming"
 import * as path from "path"
 import * as os from "os"
 import * as fs from "fs/promises"
@@ -738,9 +739,13 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 				provider.exportTaskWithId(currentTaskId)
 			}
 			break
+		case "debugTimingLog":
+			debugTiming(`[WEBVIEW] ${message.text ?? ""}`, message.values)
+			break
 		case "markSessionCompleted":
 		case "reopenSession":
 		case "resumeSession": {
+			debugTiming("[EVENT] handler received", { type: message.type })
 			try {
 				if (message.type === "resumeSession") {
 					const resolved = await resolveIncomingImages({ text: message.input, images: message.images })

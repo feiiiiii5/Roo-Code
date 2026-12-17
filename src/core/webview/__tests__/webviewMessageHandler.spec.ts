@@ -37,6 +37,10 @@ vi.mock("../diagnosticsHandler", () => ({
 	generateErrorDiagnostics: vi.fn().mockResolvedValue({ success: true, filePath: "/tmp/diagnostics.json" }),
 }))
 
+vi.mock("../../../utils/debugTiming", () => ({
+	debugTiming: vi.fn(),
+}))
+
 import type { ModelRecord } from "@roo-code/types"
 
 import { webviewMessageHandler } from "../webviewMessageHandler"
@@ -1130,5 +1134,35 @@ describe("webviewMessageHandler - downloadErrorDiagnostics", () => {
 
 		expect(vscode.window.showErrorMessage).toHaveBeenCalledWith("No active task to generate diagnostics for")
 		expect(generateErrorDiagnostics).not.toHaveBeenCalled()
+	})
+})
+
+describe("webviewMessageHandler - timing diagnostics", () => {
+	beforeEach(() => {
+		vi.clearAllMocks()
+	})
+
+	it("forwards debugTimingLog with [WEBVIEW] prefix and payload values", async () => {
+		const { debugTiming } = await import("../../../utils/debugTiming")
+
+		await webviewMessageHandler(mockClineProvider, {
+			type: "debugTimingLog",
+			text: "click resumeSession (history)",
+			values: { at: 12345 },
+		})
+
+		expect(debugTiming).toHaveBeenCalledWith("[WEBVIEW] click resumeSession (history)", { at: 12345 })
+	})
+
+	it("logs [EVENT] handler received for session lifecycle actions", async () => {
+		const { debugTiming } = await import("../../../utils/debugTiming")
+		;(mockClineProvider as any).markSessionCompleted = vi.fn().mockResolvedValue(undefined)
+
+		await webviewMessageHandler(mockClineProvider, {
+			type: "markSessionCompleted",
+			text: "task-1",
+		})
+
+		expect(debugTiming).toHaveBeenCalledWith("[EVENT] handler received", { type: "markSessionCompleted" })
 	})
 })

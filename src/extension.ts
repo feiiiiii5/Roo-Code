@@ -23,6 +23,7 @@ import "./utils/path" // Necessary to have access to String.prototype.toPosix.
 import { initializeNetworkProxy } from "./utils/networkProxy"
 
 import { Package } from "./shared/package"
+import { initTimingDiagnostics } from "./utils/debugTiming"
 import { formatLanguage } from "./shared/language"
 import { ContextProxy } from "./core/config/ContextProxy"
 import { ClineProvider } from "./core/webview/ClineProvider"
@@ -167,6 +168,12 @@ export async function activate(context: vscode.ExtensionContext) {
 			}
 		}
 	}
+
+	initTimingDiagnostics(context, () => {
+		for (const instance of ClineProvider.getActiveInstances()) {
+			instance.postStateToWebview().catch(() => {})
+		}
+	})
 
 	const provider = new ClineProvider(context, outputChannel, "sidebar", contextProxy)
 

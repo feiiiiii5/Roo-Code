@@ -45,6 +45,23 @@ vi.mock("fs", async () => {
 
 import * as fs from "fs/promises" // This will now be the mocked version
 
+vi.mock("../debugTiming", () => ({ debugTiming: vi.fn() }))
+import { debugTiming } from "../debugTiming"
+
+describe("safeWriteJson timing", () => {
+	it("logs only the file basename for [FILE] entries", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "safeWriteJson-timing-"))
+		const filePath = path.join(tempDir, "timing.json")
+		try {
+			await safeWriteJson(filePath, { ok: true })
+			const call = vi.mocked(debugTiming).mock.calls.find(([message]) => message === "[FILE] lock acquired")
+			expect(call?.[1]).toEqual({ file: "timing.json", lockMs: expect.any(Number) })
+		} finally {
+			await fs.rm(tempDir, { recursive: true, force: true })
+		}
+	})
+})
+
 describe("safeWriteJson", () => {
 	let originalConsoleError: typeof console.error
 

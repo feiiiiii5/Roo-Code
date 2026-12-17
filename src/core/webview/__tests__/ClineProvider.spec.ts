@@ -52,6 +52,8 @@ vi.mock("axios", () => ({
 
 vi.mock("../../../utils/safeWriteJson")
 
+vi.mock("../../../utils/debugTiming", () => ({ debugTiming: vi.fn(), isTimingEnabled: vi.fn(() => false) }))
+
 vi.mock("../../../utils/storage", () => ({
 	getSettingsDirectoryPath: vi.fn().mockResolvedValue("/test/settings/path"),
 	getTaskDirectoryPath: vi.fn().mockResolvedValue("/test/task/path"),
@@ -446,6 +448,48 @@ describe("ClineProvider", () => {
 		})
 	})
 
+	describe("timing diagnostics", () => {
+		test("postStateToWebview does not stringify or log the state while off", async () => {
+			const { debugTiming } = await import("../../../utils/debugTiming")
+			const getStateSpy = vi.spyOn(provider, "getStateToPostToWebview").mockResolvedValue({} as any)
+			const stringifySpy = vi.spyOn(JSON, "stringify")
+			try {
+				await provider.postStateToWebview()
+				expect(stringifySpy).not.toHaveBeenCalled()
+				expect(debugTiming).not.toHaveBeenCalledWith("[STATE] postStateToWebview", expect.anything())
+			} finally {
+				stringifySpy.mockRestore()
+				getStateSpy.mockRestore()
+			}
+		})
+
+		test("postStateToWebview records bytes and its cost separately while on", async () => {
+			const timing = await import("../../../utils/debugTiming")
+			vi.mocked(timing.isTimingEnabled).mockReturnValue(true)
+			vi.spyOn(provider, "getStateToPostToWebview").mockResolvedValue({ taskHistory: [{}] } as any)
+			try {
+				await provider.postStateToWebview()
+				expect(timing.debugTiming).toHaveBeenCalledWith(
+					"[STATE] postStateToWebview",
+					expect.objectContaining({
+						bytes: expect.any(Number),
+						instrumentationStringifyMs: expect.any(Number),
+						buildMs: expect.any(Number),
+						postCallMs: expect.any(Number),
+						historyCount: 1,
+					}),
+				)
+			} finally {
+				vi.mocked(timing.isTimingEnabled).mockReturnValue(false)
+			}
+		})
+
+		test("getStateToPostToWebview reports timingDiagnosticsEnabled", async () => {
+			const state = await provider.getStateToPostToWebview()
+			expect(state.timingDiagnosticsEnabled).toBe(false)
+		})
+	})
+
 	describe("manual context condensation", () => {
 		it("responds and reports an unavailable task", async () => {
 			const postMessage = vi.spyOn(provider, "postMessageToWebview").mockResolvedValue(undefined)
@@ -610,6 +654,7 @@ describe("ClineProvider", () => {
 
 		const mockState: ExtensionState = {
 			version: "1.0.0",
+			timingDiagnosticsEnabled: false,
 			clineMessages: [],
 			taskHistory: [],
 			shouldShowAnnouncement: false,

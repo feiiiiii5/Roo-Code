@@ -9,6 +9,10 @@ import type { HistoryItem } from "@roo-code/types"
 import { TaskHistoryStore } from "../TaskHistoryStore"
 import { GlobalFileNames } from "../../../shared/globalFileNames"
 
+vi.mock("../../../utils/debugTiming", () => ({
+	debugTiming: vi.fn(),
+}))
+
 vi.mock("../../../utils/storage", () => ({
 	getStorageBasePath: vi.fn().mockImplementation((defaultPath: string) => defaultPath),
 }))
@@ -470,6 +474,28 @@ describe("TaskHistoryStore", () => {
 			await store.invalidate("gone-task")
 
 			expect(store.get("gone-task")).toBeUndefined()
+		})
+	})
+
+	describe("withLock timing", () => {
+		it("logs [LOCK] withLock with literal caller label, waitMs, and runMs", async () => {
+			const { debugTiming } = await import("../../../utils/debugTiming")
+			vi.mocked(debugTiming).mockClear()
+
+			await store.initialize()
+			await store.upsert(makeHistoryItem({ id: "lock-timing-task" }))
+			await store.delete("lock-timing-task")
+
+			expect(debugTiming).toHaveBeenCalledWith("[LOCK] withLock", {
+				label: "upsert",
+				waitMs: expect.any(Number),
+				runMs: expect.any(Number),
+			})
+			expect(debugTiming).toHaveBeenCalledWith("[LOCK] withLock", {
+				label: "delete",
+				waitMs: expect.any(Number),
+				runMs: expect.any(Number),
+			})
 		})
 	})
 })

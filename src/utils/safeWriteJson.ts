@@ -2,6 +2,7 @@ import * as fs from "fs/promises"
 import * as fsSync from "fs"
 import * as path from "path"
 import * as lockfile from "proper-lockfile"
+import { debugTiming } from "./debugTiming"
 import { JsonStreamStringify } from "json-stream-stringify"
 
 /**
@@ -52,6 +53,7 @@ async function safeWriteJson(filePath: string, data: any, options?: SafeWriteJso
 	}
 
 	// Acquire the lock before any file operations
+	const lockStartedAt = Date.now()
 	try {
 		releaseLock = await lockfile.lock(absoluteFilePath, {
 			stale: 31000, // Stale after 31 seconds
@@ -68,6 +70,10 @@ async function safeWriteJson(filePath: string, data: any, options?: SafeWriteJso
 				console.error(`Lock at ${absoluteFilePath} was compromised:`, err)
 				throw err
 			},
+		})
+		debugTiming("[FILE] lock acquired", {
+			file: path.basename(absoluteFilePath),
+			lockMs: Date.now() - lockStartedAt,
 		})
 	} catch (lockError) {
 		// If lock acquisition fails, we throw immediately.

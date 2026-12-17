@@ -2,6 +2,7 @@ import { render, screen, fireEvent } from "@/utils/test-utils"
 
 import TaskItem from "../TaskItem"
 import { vscode } from "@/utils/vscode"
+import { setWebviewTimingEnabled } from "@/utils/debugTiming"
 
 vi.mock("@src/utils/vscode")
 vi.mock("@src/i18n/TranslationContext", () => ({
@@ -30,6 +31,19 @@ const mockTask = {
 describe("TaskItem", () => {
 	beforeEach(() => {
 		vi.clearAllMocks()
+		setWebviewTimingEnabled(false)
+	})
+
+	it("logs the history-row Resume click while timing is on", () => {
+		setWebviewTimingEnabled(true)
+		render(<TaskItem item={mockTask} variant="full" />)
+		fireEvent.click(screen.getByRole("button", { name: "history:resumeSession" }))
+		expect(vscode.postMessage).toHaveBeenCalledWith({
+			type: "debugTimingLog",
+			text: "click resumeSession (history)",
+			values: { at: expect.any(Number) },
+		})
+		expect(vscode.postMessage).toHaveBeenLastCalledWith({ type: "resumeSession", text: "1" })
 	})
 
 	it("keeps row inspection separate from Resume and confirmed completion", () => {
