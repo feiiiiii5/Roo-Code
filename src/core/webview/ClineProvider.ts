@@ -76,6 +76,7 @@ import { fileExistsAtPath } from "../../utils/fs"
 import { setTtsEnabled, setTtsSpeed } from "../../utils/tts"
 import { getWorkspaceGitInfo } from "../../utils/git"
 import { getWorkspacePath } from "../../utils/path"
+import { debugTiming, isTimingEnabled } from "../../utils/debugTiming"
 import { OrganizationAllowListViolationError } from "../../utils/errors"
 
 import { setPanel } from "../../activate/registerCommands"
@@ -2225,11 +2226,20 @@ export class ClineProvider
 	}
 
 	async markSessionCompleted(id: string) {
+		const startedAt = Date.now()
 		const { root } = await this.getSessionHistory(id)
+		const afterHistory = Date.now()
 		await this.taskHistoryStore.updateIfPresent(root.id, () => ({ sessionCompletedAt: Date.now() }))
+		const afterUpdate = Date.now()
 		this.recentTasksCache = undefined
 		this.notifyHistoryEntryWritten(root.id)
 		await this.postStateToWebview()
+		debugTiming("[FLOW] markSessionCompleted", {
+			getSessionHistoryMs: afterHistory - startedAt,
+			updateIfPresentMs: afterUpdate - afterHistory,
+			postStateMs: Date.now() - afterUpdate,
+			totalMs: Date.now() - startedAt,
+		})
 	}
 
 	async reopenSession(id: string) {
@@ -2241,7 +2251,9 @@ export class ClineProvider
 	}
 
 	async resumeSession(id: string, input?: string, images?: string[]) {
+		const startedAt = Date.now()
 		const { root, historyById } = await this.getSessionHistory(id)
+		debugTiming("[FLOW] resumeSession getSessionHistory", { ms: Date.now() - startedAt })
 		if (root.sessionCompletedAt !== undefined) {
 			vscode.window.showInformationMessage(t("common:session_history.reopen_first"))
 			return
@@ -2271,9 +2283,15 @@ export class ClineProvider
 			const hasInput = Boolean(input || images?.length)
 			await current.handleWebviewAskResponse(hasInput ? "messageResponse" : "yesButtonClicked", input, images)
 			await this.postMessageToWebview({ type: "resumeSessionInputUsed", text: target.taskId })
+			debugTiming("[FLOW] resumeSession askResponse path", { totalMs: Date.now() - startedAt })
 			return
 		}
+		const beforeShow = Date.now()
 		await this.showTaskWithId(target.taskId)
+		debugTiming("[FLOW] resumeSession showTaskWithId", {
+			showMs: Date.now() - beforeShow,
+			totalMs: Date.now() - startedAt,
+		})
 	}
 
 	async showTaskWithId(id: string) {
@@ -2452,10 +2470,25 @@ export class ClineProvider
 
 	async postStateToWebview() {
 		this.postedSharedSeq = this.sharedChangeSeq
+		const startedAt = Date.now()
 		const state = await this.getStateToPostToWebview()
+		const builtAt = Date.now()
 		this.clineMessagesSeq++
 		state.clineMessagesSeq = this.clineMessagesSeq
 		this.postMessageToWebview({ type: "state", state })
+		if (isTimingEnabled()) {
+			const postedAt = Date.now()
+			// `bytes` is the serialized string length, an approximation of byte size.
+			const bytes = JSON.stringify(state).length
+			debugTiming("[STATE] postStateToWebview", {
+				buildMs: builtAt - startedAt,
+				postCallMs: postedAt - builtAt,
+				historyCount: state.taskHistory?.length,
+				messageCount: state.clineMessages?.length,
+				bytes,
+				instrumentationStringifyMs: Date.now() - postedAt,
+			})
+		}
 	}
 
 	/**
@@ -2743,6 +2776,7 @@ export class ClineProvider
 				}
 			})(),
 			debug: vscode.workspace.getConfiguration(Package.name).get<boolean>("debug", false),
+			timingDiagnosticsEnabled: isTimingEnabled(),
 		}
 	}
 
@@ -2755,7 +2789,12 @@ export class ClineProvider
 	async getState(): Promise<
 		Omit<
 			ExtensionState,
-			"clineMessages" | "renderContext" | "hasOpenedModeSelector" | "version" | "shouldShowAnnouncement"
+			| "clineMessages"
+			| "renderContext"
+			| "hasOpenedModeSelector"
+			| "version"
+			| "shouldShowAnnouncement"
+			| "timingDiagnosticsEnabled"
 		>
 	> {
 		const stateValues = this.contextProxy.getValues()

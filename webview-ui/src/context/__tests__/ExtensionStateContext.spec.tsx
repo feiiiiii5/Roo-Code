@@ -9,6 +9,29 @@ import {
 } from "@roo-code/types"
 
 import { ExtensionStateContextProvider, useExtensionState, mergeExtensionState } from "../ExtensionStateContext"
+import { isWebviewTimingEnabled, setWebviewTimingEnabled } from "@src/utils/debugTiming"
+
+describe("timing diagnostics flag", () => {
+	const postState = (state: Record<string, unknown>) =>
+		act(() => {
+			window.dispatchEvent(new MessageEvent("message", { data: { type: "state", state } }))
+		})
+
+	it("follows the state field and keeps it when a state omits the field", () => {
+		setWebviewTimingEnabled(false)
+		render(
+			<ExtensionStateContextProvider>
+				<div />
+			</ExtensionStateContextProvider>,
+		)
+		postState({ timingDiagnosticsEnabled: true })
+		expect(isWebviewTimingEnabled()).toBe(true)
+		postState({ mode: "code" })
+		expect(isWebviewTimingEnabled()).toBe(true)
+		postState({ timingDiagnosticsEnabled: false })
+		expect(isWebviewTimingEnabled()).toBe(false)
+	})
+})
 
 const TestComponent = () => {
 	const { allowedCommands, setAllowedCommands, soundEnabled, showRooIgnoredFiles, setShowRooIgnoredFiles } =
@@ -187,6 +210,7 @@ describe("mergeExtensionState", () => {
 	it("should correctly merge extension states", () => {
 		const baseState: ExtensionState = {
 			version: "",
+			timingDiagnosticsEnabled: false,
 			mcpEnabled: false,
 			clineMessages: [],
 			taskHistory: [],
@@ -250,6 +274,7 @@ describe("mergeExtensionState", () => {
 	describe("clineMessagesSeq protection", () => {
 		const baseState: ExtensionState = {
 			version: "",
+			timingDiagnosticsEnabled: false,
 			mcpEnabled: false,
 			clineMessages: [],
 			taskHistory: [],
@@ -386,4 +411,11 @@ describe("mergeExtensionState", () => {
 			expect(result.clineMessagesSeq).toBe(1)
 		})
 	})
+})
+
+// Share the renderer's React instance across Vite and native dependencies.
+vi.mock("react", async () => {
+	const { createRequire } = await import("node:module")
+	const react = createRequire(import.meta.url)("react")
+	return { ...react, default: react }
 })

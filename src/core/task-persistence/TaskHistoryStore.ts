@@ -7,6 +7,7 @@ import type { HistoryItem } from "@roo-code/types"
 import { GlobalFileNames } from "../../shared/globalFileNames"
 import { safeWriteJson } from "../../utils/safeWriteJson"
 import { getStorageBasePath } from "../../utils/storage"
+import { debugTiming } from "../../utils/debugTiming"
 
 /**
  * Index file format for fast startup reads.
@@ -158,7 +159,7 @@ export class TaskHistoryStore {
 	 * updates the in-memory Map, and schedules a debounced index write.
 	 */
 	async upsert(item: HistoryItem): Promise<HistoryItem[]> {
-		return this.withLock(async () => {
+		return this.withLock("upsert", async () => {
 			const existing = this.cache.get(item.id)
 
 			// Merge: preserve existing metadata unless explicitly overwritten
@@ -188,7 +189,7 @@ export class TaskHistoryStore {
 		taskId: string,
 		update: (item: HistoryItem) => Partial<Omit<HistoryItem, "id">> | undefined,
 	): Promise<HistoryItem | undefined> {
-		return this.withLock(async () => {
+		return this.withLock("updateIfPresent", async () => {
 			const existing = this.cache.get(taskId)
 			if (!existing) {
 				return undefined
@@ -210,7 +211,7 @@ export class TaskHistoryStore {
 	 * Delete a single task's history item.
 	 */
 	async delete(taskId: string): Promise<void> {
-		return this.withLock(async () => {
+		return this.withLock("delete", async () => {
 			this.cache.delete(taskId)
 
 			// Remove per-task file (best-effort)
@@ -234,7 +235,7 @@ export class TaskHistoryStore {
 	 * Delete multiple tasks' history items in a batch.
 	 */
 	async deleteMany(taskIds: string[]): Promise<void> {
-		return this.withLock(async () => {
+		return this.withLock("deleteMany", async () => {
 			for (const taskId of taskIds) {
 				this.cache.delete(taskId)
 
@@ -265,7 +266,7 @@ export class TaskHistoryStore {
 	 */
 	async reconcile(): Promise<void> {
 		// Run through the write lock to prevent interleaving with upsert/delete
-		return this.withLock(async () => {
+		return this.withLock("reconcile", async () => {
 			const tasksDir = await this.getTasksDir()
 
 			let dirEntries: string[]
@@ -557,8 +558,17 @@ export class TaskHistoryStore {
 	 * Serializes all read-modify-write operations within a single extension
 	 * host process to prevent concurrent interleaving.
 	 */
-	private withLock<T>(fn: () => Promise<T>): Promise<T> {
-		const result = this.writeLock.then(fn, fn)
+	private withLock<T>(label: string, fn: () => Promise<T>): Promise<T> {
+		const queuedAt = Date.now()
+		const timed = async () => {
+			const startedAt = Date.now()
+			try {
+				return await fn()
+			} finally {
+				debugTiming("[LOCK] withLock", { label, waitMs: startedAt - queuedAt, runMs: Date.now() - startedAt })
+			}
+		}
+		const result = this.writeLock.then(timed, timed)
 		this.writeLock = result.then(
 			() => {},
 			() => {},

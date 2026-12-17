@@ -3,6 +3,7 @@ import { ArrowRight, Folder } from "lucide-react"
 import type { DisplayHistoryItem } from "./types"
 
 import { vscode } from "@/utils/vscode"
+import { webviewDebugTiming } from "@/utils/debugTiming"
 import { cn } from "@/lib/utils"
 import { Checkbox } from "@/components/ui/checkbox"
 
@@ -126,7 +127,10 @@ const TaskItem = ({
 									<Button
 										variant="ghost"
 										size="sm"
-										onClick={() => vscode.postMessage({ type: "resumeSession", text: item.id })}>
+										onClick={() => {
+											webviewDebugTiming("click resumeSession (history)")
+											vscode.postMessage({ type: "resumeSession", text: item.id })
+										}}>
 										{t("history:resumeSession")}
 									</Button>
 									<SessionCompletionButton taskId={item.id} completed={completed} />

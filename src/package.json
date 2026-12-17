@@ -438,6 +438,11 @@
 					"default": false,
 					"description": "%settings.debug.description%"
 				},
+				"roo-cline.timingDiagnostics.enabled": {
+					"type": "boolean",
+					"default": false,
+					"description": "%settings.timingDiagnostics.enabled.description%"
+				},
 				"roo-cline.debugProxy.enabled": {
 					"type": "boolean",
 					"default": false,

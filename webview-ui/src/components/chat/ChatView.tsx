@@ -23,6 +23,7 @@ import { ProfileValidator } from "@roo/ProfileValidator"
 import { getLatestTodo } from "@roo/todo"
 
 import { vscode } from "@src/utils/vscode"
+import { webviewDebugTiming } from "@src/utils/debugTiming"
 import { useAppTranslation } from "@src/i18n/TranslationContext"
 import { useExtensionState } from "@src/context/ExtensionStateContext"
 import { useSelectedModel } from "@src/components/ui/hooks/useSelectedModel"
@@ -594,6 +595,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 				return
 			}
 			pendingResumeTaskIdRef.current = currentTaskItem.id
+			webviewDebugTiming("click resumeSession (chat)")
 			vscode.postMessage({
 				type: "resumeSession",
 				text: currentTaskItem.id,

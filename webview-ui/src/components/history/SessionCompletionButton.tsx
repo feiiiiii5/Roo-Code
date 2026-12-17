@@ -12,6 +12,7 @@ import {
 } from "@/components/ui"
 import { useAppTranslation } from "@/i18n/TranslationContext"
 import { vscode } from "@/utils/vscode"
+import { webviewDebugTiming } from "@/utils/debugTiming"
 
 export const SessionCompletionButton = ({ taskId, completed }: { taskId: string; completed: boolean }) => {
 	const { t } = useAppTranslation()
@@ -42,7 +43,11 @@ export const SessionCompletionButton = ({ taskId, completed }: { taskId: string;
 							<Button variant="secondary">{t("history:cancel")}</Button>
 						</AlertDialogCancel>
 						<AlertDialogAction asChild>
-							<Button onClick={() => vscode.postMessage({ type: "markSessionCompleted", text: taskId })}>
+							<Button
+								onClick={() => {
+									webviewDebugTiming("click markSessionCompleted")
+									vscode.postMessage({ type: "markSessionCompleted", text: taskId })
+								}}>
 								{t("history:confirmSessionCompleted")}
 							</Button>
 						</AlertDialogAction>

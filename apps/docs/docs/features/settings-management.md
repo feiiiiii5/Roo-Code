@@ -365,6 +365,12 @@ To configure these settings, open your VS Code settings (`Ctrl/Cmd + ,`) and sea
 - **Default**: `false`
 - **Description**: Enable debug mode for additional logging. When enabled, Roo Code will output detailed debug information to the console, useful for troubleshooting issues or understanding internal behavior.
 
+#### `roo-cline.timingDiagnostics.enabled`
+
+- **Type**: Boolean
+- **Default**: `false`
+- **Description**: Record UI and task-history timing diagnostics. When enabled, appends timing entries to `roo-timing-debug.log` in the OS temporary directory (timings, counts, sizes, and file names—not conversation text). Takes effect without restarting VS Code. May add noticeable overhead on large task histories; turn it off after investigating. Available only in VS Code Settings, not Roo Code's Settings panel.
+
 #### `roo-cline.debugProxy.enabled`
 
 - **Type**: Boolean

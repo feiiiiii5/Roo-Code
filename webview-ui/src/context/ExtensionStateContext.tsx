@@ -27,6 +27,7 @@ import { experimentDefault } from "@roo/experiments"
 
 import { vscode } from "@src/utils/vscode"
 import { convertTextMateToHljs } from "@src/utils/textMateToHljs"
+import { setWebviewTimingEnabled, webviewDebugTiming, webviewDebugTimingAfterPaint } from "@src/utils/debugTiming"
 
 export interface ExtensionStateContextType extends ExtensionState {
 	historyPreviewCollapsed?: boolean // Add the new state property
@@ -181,6 +182,7 @@ export const ExtensionStateContextProvider: React.FC<{ children: React.ReactNode
 		clineMessages: [],
 		taskHistory: [],
 		shouldShowAnnouncement: false,
+		timingDiagnosticsEnabled: false,
 		allowedCommands: [],
 		deniedCommands: [],
 		soundEnabled: false,
@@ -279,7 +281,21 @@ export const ExtensionStateContextProvider: React.FC<{ children: React.ReactNode
 			switch (message.type) {
 				case "state": {
 					const newState = message.state ?? {}
-					setState((prevState) => mergeExtensionState(prevState, newState))
+					if (newState.timingDiagnosticsEnabled !== undefined) {
+						setWebviewTimingEnabled(newState.timingDiagnosticsEnabled)
+					}
+					const receivedAt = Date.now()
+					webviewDebugTiming("state received", {
+						historyCount: newState.taskHistory?.length ?? 0,
+						messageCount: newState.clineMessages?.length ?? 0,
+					})
+					setState((prevState) => {
+						const mergeStartedAt = Date.now()
+						const merged = mergeExtensionState(prevState, newState)
+						webviewDebugTiming("state merged", { mergeMs: Date.now() - mergeStartedAt })
+						return merged
+					})
+					webviewDebugTimingAfterPaint("state painted", receivedAt)
 					setShowWelcome(!checkExistKey(newState.apiConfiguration))
 					setDidHydrateState(true)
 					// Update alwaysAllowFollowupQuestions if present in state message
@@ -390,6 +406,8 @@ export const ExtensionStateContextProvider: React.FC<{ children: React.ReactNode
 				}
 				case "taskHistoryItemUpdated": {
 					const item = message.taskHistoryItem
+					webviewDebugTiming("taskHistoryItemUpdated received")
+					webviewDebugTimingAfterPaint("taskHistoryItemUpdated painted", Date.now())
 					if (!item) {
 						break
 					}

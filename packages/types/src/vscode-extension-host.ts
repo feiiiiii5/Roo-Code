@@ -353,6 +353,8 @@ export type ExtensionState = Pick<
 	 * (captured during async getStateToPostToWebview) from overwriting newer messages.
 	 */
 	clineMessagesSeq?: number
+
+	timingDiagnosticsEnabled: boolean
 }
 
 export interface Command {
@@ -403,6 +405,7 @@ export interface WebviewMessage {
 		| "selectImages"
 		| "exportCurrentTask"
 		| "showTaskWithId"
+		| "debugTimingLog"
 		| "markSessionCompleted"
 		| "reopenSession"
 		| "resumeSession"
