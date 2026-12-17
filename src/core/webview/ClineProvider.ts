@@ -1860,7 +1860,13 @@ export class ClineProvider
 		await this.runProfileUnit(async () => {
 			this.applyInstanceValues(values)
 			await this.contextProxy.setValues(values)
-			if (!hasProviderValues) return
+			if (!hasProviderValues) {
+				// Match settings to a name-only selection (FR13); never rebuild from flat globals for an unknown name.
+				if (values.currentApiConfigName && (await this.loadInstanceProviderSettings(name))) {
+					this.updateTaskApiHandlerIfNeeded(this.getInstanceProviderSettings(), { forceRebuild: true })
+				}
+				return
+			}
 			// saveConfig replaces the profile, so unnamed partial settings overlay the stored one.
 			const stored = values.currentApiConfigName
 				? {}
@@ -2007,8 +2013,8 @@ export class ClineProvider
 		}
 	}
 
-	/** Loads the selected profile's saved settings without touching seeds (D11). */
-	private async loadInstanceProviderSettings(name: string): Promise<void> {
+	/** Loads the selected profile's saved settings without changing seeds (D11); returns success. */
+	private async loadInstanceProviderSettings(name: string): Promise<boolean> {
 		try {
 			const {
 				name: _name,
@@ -2018,11 +2024,13 @@ export class ClineProvider
 				name,
 			})
 			// A concurrent switch wins; do not cache settings for the old profile.
-			if (this.instanceSelection.apiConfigName !== name) return
+			if (this.instanceSelection.apiConfigName !== name) return false
 			// An empty CLI default profile must not replace runtime-injected settings.
 			if (providerSettings.apiProvider) this.instanceProviderSettings = providerSettings
+			return true
 		} catch (error) {
 			this.log(`[loadInstanceProviderSettings] ${String(error)}`)
+			return false
 		}
 	}
 

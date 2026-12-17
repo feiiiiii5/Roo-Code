@@ -1003,6 +1003,44 @@ describe("ClineProvider - multiple Roo views", () => {
 			expect((await sidebar.getState()).apiConfiguration.apiProvider).toBe("openai")
 		})
 
+		it("API setConfiguration with a profile name alone loads that profile's settings", async () => {
+			const sidebar = createProvider("sidebar")
+			const other = createProvider()
+			await sidebar.setInstanceApiConfig("home", { apiProvider: "anthropic" }, { seed: true })
+			await other.setInstanceApiConfig("home", { apiProvider: "anthropic" }, { seed: false })
+			const saveConfig = vi.spyOn(sidebar.providerSettingsManager, "saveConfig").mockResolvedValue("id")
+			vi.spyOn(sidebar.providerSettingsManager, "getProfile").mockResolvedValue({
+				name: "work",
+				id: "w",
+				apiProvider: "gemini",
+				apiModelId: "g-1",
+			} as any)
+			const task: any = { taskId: "t", apiConfiguration: {}, updateApiConfiguration: vi.fn() }
+			;(sidebar as any).clineStack = [task]
+
+			await sidebar.setConfigurationFromApi({ currentApiConfigName: "work" })
+
+			const state = await sidebar.getState()
+			expect(state.currentApiConfigName).toBe("work")
+			expect(state.apiConfiguration).toMatchObject({ apiProvider: "gemini", apiModelId: "g-1" })
+			expect(task.updateApiConfiguration).toHaveBeenCalledWith(expect.objectContaining({ apiProvider: "gemini" }))
+			expect(saveConfig).not.toHaveBeenCalled()
+			expect(other.getInstanceSelection().apiConfigName).toBe("home")
+			expect((await other.getState()).apiConfiguration.apiProvider).toBe("anthropic")
+		})
+
+		it("API setConfiguration with an unknown profile name does not rebuild the task handler", async () => {
+			const sidebar = createProvider("sidebar")
+			await sidebar.setInstanceApiConfig("home", { apiProvider: "anthropic" }, { seed: true })
+			vi.spyOn(sidebar.providerSettingsManager, "getProfile").mockRejectedValue(new Error("not found"))
+			const task: any = { taskId: "t", apiConfiguration: {}, updateApiConfiguration: vi.fn() }
+			;(sidebar as any).clineStack = [task]
+
+			await sidebar.setConfigurationFromApi({ currentApiConfigName: "missing" })
+
+			expect(task.updateApiConfiguration).not.toHaveBeenCalled()
+		})
+
 		it("createTask provider settings without a profile name apply to the view", async () => {
 			const view = createProvider()
 			await view.setInstanceApiConfig("work", { apiProvider: "anthropic", apiModelId: "a" }, { seed: false })

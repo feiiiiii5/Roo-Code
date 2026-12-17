@@ -288,12 +288,13 @@ const ApiOptions = ({
 				field: keyof ProviderSettings,
 				defaultValue?: string,
 			) => {
+				// Count both resets as user edits so another view's save can't pair the new provider with its old model (D12).
 				// in case we haven't set a default value for a provider
 				if (!defaultValue) return
 
 				// 1) If nothing is set, initialize to the provider default.
 				if (!modelId) {
-					setApiConfigurationField(field, defaultValue, false)
+					setApiConfigurationField(field, defaultValue, true)
 					return
 				}
 
@@ -317,7 +318,7 @@ const ApiOptions = ({
 				const filteredModels = filterModels(staticModels, provider, organizationAllowList)
 				const isValidModel = !!filteredModels && Object.prototype.hasOwnProperty.call(filteredModels, modelId)
 				if (!isValidModel) {
-					setApiConfigurationField(field, defaultValue, false)
+					setApiConfigurationField(field, defaultValue, true)
 				}
 			}
 

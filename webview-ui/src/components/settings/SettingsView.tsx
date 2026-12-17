@@ -201,6 +201,19 @@ function getChangedKeys(baseline: SettingsSnapshot, incoming: SettingsSnapshot, 
 	})
 }
 
+/** Only re-posts that change a key without a pending save count toward expiry. */
+export function countsTowardPendingExpiry(
+	baseline: SettingsSnapshot,
+	incoming: SettingsSnapshot,
+	pending: PendingSaves,
+): boolean {
+	const profilePending = Object.keys(pending.profile).length > 0
+	return mergeableSettingKeys.some((key) => {
+		if (key in pending.settings || (key === "apiConfiguration" && profilePending)) return false
+		return !isSameValue((incoming as Record<string, unknown>)[key], (baseline as Record<string, unknown>)[key])
+	})
+}
+
 /**
  * Merges posted state without side effects (FR10, FR11).
  * Takes shared values if the buffer matches the baseline. Takes profile fields unless
@@ -381,7 +394,10 @@ const SettingsView = forwardRef<SettingsViewRef, SettingsViewProps>(({ onDone, t
 			protectedFields,
 			pending,
 		).baseline
-		pendingRepostsLeft.current = Math.max(0, pendingRepostsLeft.current - 1)
+		// Streaming updates and partial echoes must not count, or the save expires before its echo.
+		if (countsTowardPendingExpiry(previousBaseline, extensionState, pending)) {
+			pendingRepostsLeft.current = Math.max(0, pendingRepostsLeft.current - 1)
+		}
 		// A rejected or rewritten save is never echoed; stop protecting it after a few re-posts.
 		pendingSaves.current =
 			pendingRepostsLeft.current === 0
@@ -422,33 +438,8 @@ const SettingsView = forwardRef<SettingsViewRef, SettingsViewProps>(({ onDone, t
 					return prevState
 				}
 
-				const previousValue = prevState.apiConfiguration?.[field]
-
-				// Helper to check if two values are semantically equal
-				const areValuesEqual = (a: any, b: any): boolean => {
-					if (a === b) return true
-					if (a == null && b == null) return true
-					if (typeof a !== typeof b) return false
-					if (typeof a === "object" && typeof b === "object") {
-						return JSON.stringify(a) === JSON.stringify(b)
-					}
-					return false
-				}
-
-				// Only skip change detection for automatic initialization (not user actions)
-				// This prevents the dirty state when the component initializes and auto-syncs values
-				const isInitialSync =
-					!isUserAction &&
-					(previousValue === undefined || previousValue === "" || previousValue === null) &&
-					value !== undefined &&
-					value !== "" &&
-					value !== null
-
-				// Also skip if it's an automatic sync with semantically equal values
-				const isAutomaticNoOpSync = !isUserAction && areValuesEqual(previousValue, value)
-
-				// Debounced user typing (custom headers) arrives as non-user calls, so whatever enables Save is an edit.
-				if (!isInitialSync && !isAutomaticNoOpSync) {
+				// Let newer saves from other views replace automatic adjustments (D12).
+				if (isUserAction) {
 					editedProfileFields.current.add(field)
 					setChangeDetected(true)
 				}
@@ -532,12 +523,15 @@ const SettingsView = forwardRef<SettingsViewRef, SettingsViewProps>(({ onDone, t
 			const dirtySettings = getDirtySettings(cachedState, baselineState.current)
 			vscode.postMessage({ type: "updateSettings", updatedSettings: dirtySettings })
 			const profileEdited = editedProfileFields.current.size > 0
-			const savedProfileFields = Object.fromEntries(
-				[...editedProfileFields.current].map((field) => [
-					field,
-					(apiConfiguration as Record<string, unknown>)[field],
-				]),
-			)
+			// Protect automatic adjustments too: saving sends the whole profile.
+			const baselineProfile = (baselineState.current.apiConfiguration ?? {}) as Record<string, unknown>
+			const savedProfileFields = profileEdited
+				? Object.fromEntries(
+						Object.entries(apiConfiguration).filter(
+							([field, value]) => !isSameValue(value, baselineProfile[field]),
+						),
+					)
+				: {}
 			pendingSaves.current = {
 				settings: { ...pendingSaves.current.settings, ...dirtySettings },
 				profile: { ...pendingSaves.current.profile, ...savedProfileFields },

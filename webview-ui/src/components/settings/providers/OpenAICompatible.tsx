@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect } from "react"
+import { useState, useCallback, useEffect, useRef } from "react"
 import { useEvent } from "react-use"
 import { Checkbox } from "vscrui"
 import { VSCodeButton, VSCodeTextField } from "@vscode/webview-ui-toolkit/react"
@@ -52,6 +52,9 @@ export const OpenAICompatible = ({
 		return Object.entries(headers)
 	})
 
+	// Only user edits to header rows can enable Save, not mount-time sync (D12).
+	const headersEditedByUser = useRef(false)
+
 	const handleAddCustomHeader = useCallback(() => {
 		// Only update the local state to show the new row in the UI.
 		setCustomHeaders((prev) => [...prev, ["", ""]])
@@ -59,6 +62,7 @@ export const OpenAICompatible = ({
 	}, [])
 
 	const handleUpdateHeaderKey = useCallback((index: number, newKey: string) => {
+		headersEditedByUser.current = true
 		setCustomHeaders((prev) => {
 			const updated = [...prev]
 
@@ -71,6 +75,7 @@ export const OpenAICompatible = ({
 	}, [])
 
 	const handleUpdateHeaderValue = useCallback((index: number, newValue: string) => {
+		headersEditedByUser.current = true
 		setCustomHeaders((prev) => {
 			const updated = [...prev]
 
@@ -83,6 +88,7 @@ export const OpenAICompatible = ({
 	}, [])
 
 	const handleRemoveCustomHeader = useCallback((index: number) => {
+		headersEditedByUser.current = true
 		setCustomHeaders((prev) => prev.filter((_, i) => i !== index))
 	}, [])
 
@@ -92,7 +98,10 @@ export const OpenAICompatible = ({
 	useEffect(() => {
 		const timer = setTimeout(() => {
 			const headerObject = convertHeadersToObject(customHeaders)
-			setApiConfigurationField("openAiHeaders", headerObject, false)
+			const isUserAction = headersEditedByUser.current
+			// Later syncs without edits (e.g., adding an empty row) are automatic.
+			headersEditedByUser.current = false
+			setApiConfigurationField("openAiHeaders", headerObject, isUserAction)
 		}, 300)
 
 		return () => clearTimeout(timer)
@@ -259,15 +268,16 @@ export const OpenAICompatible = ({
 							...apiConfiguration,
 							reasoningEffort: apiConfiguration.openAiCustomModelInfo?.reasoningEffort,
 						}}
-						setApiConfigurationField={(field, value) => {
+						setApiConfigurationField={(field, value, isUserAction) => {
 							if (field === "reasoningEffort") {
 								const openAiCustomModelInfo =
 									apiConfiguration.openAiCustomModelInfo || openAiModelInfoSaneDefaults
 
-								setApiConfigurationField("openAiCustomModelInfo", {
-									...openAiCustomModelInfo,
-									reasoningEffort: value as ReasoningEffort,
-								})
+								setApiConfigurationField(
+									"openAiCustomModelInfo",
+									{ ...openAiCustomModelInfo, reasoningEffort: value as ReasoningEffort },
+									isUserAction,
+								)
 							}
 						}}
 						modelInfo={{

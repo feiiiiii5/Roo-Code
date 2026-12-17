@@ -1,5 +1,5 @@
 import React from "react"
-import { render, screen, fireEvent } from "@/utils/test-utils"
+import { render, screen, fireEvent, act } from "@/utils/test-utils"
 import { OpenAICompatible } from "../OpenAICompatible"
 import { ProviderSettings } from "@roo-code/types"
 
@@ -310,6 +310,52 @@ describe("OpenAICompatible Component - includeMaxTokens checkbox", () => {
 			// Check that the description has the correct styling classes
 			const description = screen.getByText("settings:includeMaxOutputTokensDescription")
 			expect(description).toHaveClass("text-sm", "text-vscode-descriptionForeground", "ml-6")
+		})
+	})
+
+	describe("Custom headers", () => {
+		const renderWithHeaders = () =>
+			render(
+				<OpenAICompatible
+					apiConfiguration={{ apiProvider: "openai" } as ProviderSettings}
+					setApiConfigurationField={mockSetApiConfigurationField}
+					organizationAllowList={mockOrganizationAllowList}
+				/>,
+			)
+		const headerCalls = () => mockSetApiConfigurationField.mock.calls.filter(([field]) => field === "openAiHeaders")
+
+		afterEach(() => vi.useRealTimers())
+
+		it("syncs headers on mount as a non-user call", () => {
+			vi.useFakeTimers()
+			renderWithHeaders()
+			act(() => vi.advanceTimersByTime(300))
+			expect(headerCalls()).toEqual([["openAiHeaders", {}, false]])
+		})
+
+		it("passes isUserAction=true after the user changes a header row", () => {
+			vi.useFakeTimers()
+			renderWithHeaders()
+			act(() => vi.advanceTimersByTime(300))
+			fireEvent.click(screen.getByTitle("settings:common.add").querySelector("button")!)
+			fireEvent.change(screen.getAllByPlaceholderText("settings:providers.headerName")[0], {
+				target: { value: "X-Key" },
+			})
+			act(() => vi.advanceTimersByTime(300))
+			expect(headerCalls().at(-1)).toEqual(["openAiHeaders", { "X-Key": "" }, true])
+		})
+
+		it("treats a later sync without a row change as automatic again", () => {
+			vi.useFakeTimers()
+			renderWithHeaders()
+			fireEvent.click(screen.getByTitle("settings:common.add").querySelector("button")!)
+			fireEvent.change(screen.getAllByPlaceholderText("settings:providers.headerName")[0], {
+				target: { value: "X-Key" },
+			})
+			act(() => vi.advanceTimersByTime(300))
+			fireEvent.click(screen.getByTitle("settings:common.add").querySelector("button")!)
+			act(() => vi.advanceTimersByTime(300))
+			expect(headerCalls().at(-1)?.[2]).toBe(false)
 		})
 	})
 })

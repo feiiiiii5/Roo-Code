@@ -1,8 +1,8 @@
-import React, { StrictMode, useEffect } from "react"
+import React, { StrictMode, createRef, useEffect } from "react"
 import { render, screen, fireEvent, waitFor, act } from "@testing-library/react"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 
-import SettingsView from "../SettingsView"
+import SettingsView, { type SettingsViewRef } from "../SettingsView"
 import { useExtensionState } from "@src/context/ExtensionStateContext"
 import { vscode } from "@src/utils/vscode"
 
@@ -51,13 +51,24 @@ vi.mock("../ApiOptions", () => {
 		}, [missing, setApiConfigurationField])
 		return (
 			<>
+				<span data-testid="model-id">{apiConfiguration?.apiModelId}</span>
 				<button data-testid="edit-model" onClick={() => setApiConfigurationField("apiModelId", "model-c")}>
 					edit
 				</button>
 				<button
+					data-testid="auto-adjust-model"
+					onClick={() => setApiConfigurationField("apiModelId", "model-auto", false)}>
+					auto
+				</button>
+				<button
 					data-testid="edit-headers"
-					onClick={() => setApiConfigurationField("openAiHeaders", { "X-Key": "v" }, false)}>
+					onClick={() => setApiConfigurationField("openAiHeaders", { "X-Key": "v" }, true)}>
 					headers
+				</button>
+				<button
+					data-testid="sync-headers"
+					onClick={() => setApiConfigurationField("openAiHeaders", { "X-Key": "v" }, false)}>
+					sync headers
 				</button>
 			</>
 		)
@@ -65,10 +76,22 @@ vi.mock("../ApiOptions", () => {
 	return { default: MockApiOptions }
 })
 vi.mock("../NotificationSettings", () => ({
-	NotificationSettings: ({ setCachedStateField }: any) => (
-		<button data-testid="toggle-sound" onClick={() => setCachedStateField("soundEnabled", true)}>
-			sound
-		</button>
+	NotificationSettings: ({ setCachedStateField, soundEnabled }: any) => (
+		<>
+			<span data-testid="sound-value">{String(soundEnabled)}</span>
+			<button data-testid="toggle-sound" onClick={() => setCachedStateField("soundEnabled", true)}>
+				sound
+			</button>
+			<button data-testid="toggle-tts" onClick={() => setCachedStateField("ttsEnabled", true)}>
+				tts
+			</button>
+			<button data-testid="set-tts-speed" onClick={() => setCachedStateField("ttsSpeed", 2)}>
+				speed
+			</button>
+			<button data-testid="set-volume" onClick={() => setCachedStateField("soundVolume", 0.9)}>
+				volume
+			</button>
+		</>
 	),
 }))
 vi.mock("../AutoApproveSettings", () => ({ AutoApproveSettings: () => null }))
@@ -100,24 +123,34 @@ const baseState = (overrides: Record<string, unknown> = {}) => ({
 
 const postedMessages = () => vi.mocked(vscode.postMessage).mock.calls.map(([message]) => message as any)
 
-function renderSettings(targetSection: string) {
+function renderSettings(initialSection: string) {
 	const queryClient = new QueryClient()
+	const settingsRef = createRef<SettingsViewRef>()
+	let section = initialSection
 	const tree = () => (
 		<StrictMode>
 			<QueryClientProvider client={queryClient}>
-				<SettingsView onDone={vi.fn()} targetSection={targetSection} />
+				<SettingsView ref={settingsRef} onDone={vi.fn()} targetSection={section} />
 			</QueryClientProvider>
 		</StrictMode>
 	)
 	const view = render(tree())
 	return {
+		settingsRef,
 		rerenderWith: (state: object) =>
 			act(() => {
 				vi.mocked(useExtensionState).mockReturnValue(state as any)
 				view.rerender(tree())
 			}),
+		showSection: (name: string) =>
+			act(() => {
+				section = name
+				view.rerender(tree())
+			}),
 	}
 }
+
+const isSaveDisabled = () => (screen.getByTestId("save-button") as HTMLButtonElement).disabled
 
 describe("SettingsView save with another view's profile edit", () => {
 	beforeEach(() => {
@@ -143,7 +176,7 @@ describe("SettingsView save with another view's profile edit", () => {
 		expect(messages.find((message) => message.type === "debugSetting")).toBeUndefined()
 	})
 
-	it("saves a debounced header edit that arrives as a non-user call", async () => {
+	it("saves a debounced header edit only when it arrives as a user call", async () => {
 		// The header editor's mount-time sync has already stored empty headers.
 		vi.mocked(useExtensionState).mockReturnValue(
 			baseState({ apiConfiguration: { apiProvider: "openai", apiModelId: "model-a", openAiHeaders: {} } }) as any,
@@ -151,11 +184,102 @@ describe("SettingsView save with another view's profile edit", () => {
 		renderSettings("providers")
 		await waitFor(() => expect(screen.getByTestId("edit-headers")).toBeInTheDocument())
 
+		fireEvent.click(screen.getByTestId("sync-headers"))
+		expect(isSaveDisabled()).toBe(true)
+
 		fireEvent.click(screen.getByTestId("edit-headers"))
 		fireEvent.click(screen.getByTestId("save-button"))
 
 		const upsert = postedMessages().find((message) => message.type === "upsertApiConfiguration")
 		expect(upsert?.apiConfiguration).toMatchObject({ openAiHeaders: { "X-Key": "v" } })
+	})
+
+	it("a stale re-post after saving keeps an automatically adjusted field that the save sent", async () => {
+		const { rerenderWith } = renderSettings("providers")
+		await waitFor(() => expect(screen.getByTestId("auto-adjust-model")).toBeInTheDocument())
+
+		fireEvent.click(screen.getByTestId("auto-adjust-model"))
+		fireEvent.click(screen.getByTestId("edit-headers"))
+		fireEvent.click(screen.getByTestId("save-button"))
+		const upsert = postedMessages().find((message) => message.type === "upsertApiConfiguration")
+		expect(upsert?.apiConfiguration).toMatchObject({ apiModelId: "model-auto" })
+
+		// A post sent before the save still carries the old model.
+		rerenderWith(baseState({ terminalCommandDelay: 50 }))
+		expect(screen.getByTestId("model-id")).toHaveTextContent("model-auto")
+	})
+
+	it("a newer save from another view replaces an automatically adjusted field", async () => {
+		const { rerenderWith } = renderSettings("providers")
+		await waitFor(() => expect(screen.getByTestId("auto-adjust-model")).toBeInTheDocument())
+
+		fireEvent.click(screen.getByTestId("auto-adjust-model"))
+		expect(screen.getByTestId("model-id")).toHaveTextContent("model-auto")
+		rerenderWith(baseState({ apiConfiguration: { apiProvider: "openai", apiModelId: "model-new" } }))
+		expect(screen.getByTestId("model-id")).toHaveTextContent("model-new")
+
+		fireEvent.click(screen.getByTestId("edit-headers"))
+		fireEvent.click(screen.getByTestId("save-button"))
+		const upsert = postedMessages().find((message) => message.type === "upsertApiConfiguration")
+		expect(upsert?.apiConfiguration).toMatchObject({ apiModelId: "model-new", openAiHeaders: { "X-Key": "v" } })
+	})
+
+	it("leaving after only automatic adjustments shows no Unsaved Changes prompt", async () => {
+		const { settingsRef, rerenderWith } = renderSettings("providers")
+		await waitFor(() => expect(screen.getByTestId("auto-adjust-model")).toBeInTheDocument())
+
+		fireEvent.click(screen.getByTestId("auto-adjust-model"))
+		fireEvent.click(screen.getByTestId("sync-headers"))
+		rerenderWith(baseState({ apiConfiguration: { apiProvider: "openai", apiModelId: "model-new" } }))
+
+		const leave = vi.fn()
+		act(() => settingsRef.current?.checkUnsaveChanges(leave))
+		expect(leave).toHaveBeenCalledTimes(1)
+		expect(screen.queryByTestId("alert-dialog")).toBeNull()
+		expect(isSaveDisabled()).toBe(true)
+	})
+
+	it("unrelated re-posts while a task streams keep the saved value on screen", async () => {
+		const { rerenderWith } = renderSettings("notifications")
+		await waitFor(() => expect(screen.getByTestId("toggle-sound")).toBeInTheDocument())
+
+		fireEvent.click(screen.getByTestId("toggle-sound"))
+		fireEvent.click(screen.getByTestId("save-button"))
+		// Chat updates change no mergeable setting; the delayed settings post still carries the old value.
+		for (let iter = 0; iter < 6; iter++) {
+			rerenderWith(baseState({ clineMessages: [{ ts: iter }] }))
+		}
+		rerenderWith(baseState({ soundEnabled: false }))
+
+		expect(screen.getByTestId("sound-value")).toHaveTextContent("true")
+	})
+
+	it("partial echoes of a multi-key save keep the new profile value on screen", async () => {
+		const { rerenderWith, showSection } = renderSettings("notifications")
+		await waitFor(() => expect(screen.getByTestId("toggle-sound")).toBeInTheDocument())
+
+		fireEvent.click(screen.getByTestId("toggle-sound"))
+		fireEvent.click(screen.getByTestId("toggle-tts"))
+		fireEvent.click(screen.getByTestId("set-tts-speed"))
+		fireEvent.click(screen.getByTestId("set-volume"))
+		showSection("providers")
+		await waitFor(() => expect(screen.getByTestId("edit-model")).toBeInTheDocument())
+		fireEvent.click(screen.getByTestId("edit-model"))
+		fireEvent.click(screen.getByTestId("save-button"))
+
+		const echoes: Record<string, unknown>[] = [
+			{ soundEnabled: true },
+			{ soundEnabled: true, ttsEnabled: true },
+			{ soundEnabled: true, ttsEnabled: true, ttsSpeed: 2 },
+			{ soundEnabled: true, ttsEnabled: true, ttsSpeed: 2, soundVolume: 0.9 },
+			{ soundEnabled: true, ttsEnabled: true, ttsSpeed: 2, soundVolume: 0.9 },
+		]
+		for (const [index, echo] of echoes.entries()) {
+			// Each echo also carries a stale model and a changed field that has no pending save.
+			const apiConfiguration = { apiProvider: "openai", apiModelId: "model-a", openAiBaseUrl: `u${index}` }
+			rerenderWith(baseState({ ...echo, apiConfiguration }))
+			expect(screen.getByTestId("model-id")).toHaveTextContent("model-c")
+		}
 	})
 
 	it("stops protecting a save the extension never echoes", async () => {
