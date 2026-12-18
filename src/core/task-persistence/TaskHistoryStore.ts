@@ -1,6 +1,7 @@
 import * as fs from "fs/promises"
 import * as fsSync from "fs"
 import * as path from "path"
+import * as lockfile from "proper-lockfile"
 
 import type { HistoryItem } from "@roo-code/types"
 
@@ -47,10 +48,19 @@ export class TaskHistoryStore {
 	private readonly onWrite?: (items: HistoryItem[]) => Promise<void>
 	private cache: Map<string, HistoryItem> = new Map()
 	private writeLock: Promise<void> = Promise.resolve()
+	// Separate from writeLock so task saves never wait on a slow index write.
+	private indexWriteChain: Promise<void> = Promise.resolve()
 	private indexWriteTimer: ReturnType<typeof setTimeout> | null = null
 	private fsWatcher: fsSync.FSWatcher | null = null
 	private reconcileTimer: ReturnType<typeof setTimeout> | null = null
 	private disposed = false
+	// IDs this window changed since the last successful index write; only these are merged into the disk index.
+	private dirtyIds = new Set<string>()
+	private deletedIds = new Set<string>()
+	// Reconcile copies may be older than another window's entry, so they only fill gaps in the disk index.
+	private reconciledIds = new Set<string>()
+	// Entries this window last wrote, reused while the index file is unchanged to skip re-parsing it.
+	private lastWrittenIndex: { mtimeMs: number; size: number; entries: HistoryItem[] } | null = null
 
 	/**
 	 * Promise that resolves when initialization is complete.
@@ -64,6 +74,8 @@ export class TaskHistoryStore {
 
 	/** Periodic reconciliation interval in milliseconds. */
 	private static readonly RECONCILE_INTERVAL_MS = 5 * 60 * 1000
+
+	private static readonly INDEX_MERGE_LOCK_NAME = "_index.merge"
 
 	constructor(globalStoragePath: string, options?: TaskHistoryStoreOptions) {
 		this.globalStoragePath = globalStoragePath
@@ -170,6 +182,7 @@ export class TaskHistoryStore {
 
 			// Update in-memory cache
 			this.cache.set(merged.id, merged)
+			this.markDirty(merged.id)
 
 			// Schedule debounced index write
 			this.scheduleIndexWrite()
@@ -201,6 +214,7 @@ export class TaskHistoryStore {
 			const merged = { ...existing, ...changes, id: taskId }
 			await this.writeTaskFile(merged)
 			this.cache.set(taskId, merged)
+			this.markDirty(taskId)
 			this.scheduleIndexWrite()
 			await this.onWrite?.(this.getAll())
 			return merged
@@ -213,6 +227,7 @@ export class TaskHistoryStore {
 	async delete(taskId: string): Promise<void> {
 		return this.withLock("delete", async () => {
 			this.cache.delete(taskId)
+			this.markDeleted(taskId)
 
 			// Remove per-task file (best-effort)
 			try {
@@ -238,6 +253,7 @@ export class TaskHistoryStore {
 		return this.withLock("deleteMany", async () => {
 			for (const taskId of taskIds) {
 				this.cache.delete(taskId)
+				this.markDeleted(taskId)
 
 				try {
 					const filePath = await this.getTaskFilePath(taskId)
@@ -290,6 +306,7 @@ export class TaskHistoryStore {
 						const item = await this.readTaskFile(taskId)
 						if (item) {
 							this.cache.set(taskId, item)
+							this.markReconciled(taskId)
 							changed = true
 						}
 					} catch {
@@ -302,6 +319,7 @@ export class TaskHistoryStore {
 			for (const taskId of cacheIds) {
 				if (!onDiskIds.has(taskId)) {
 					this.cache.delete(taskId)
+					this.markDeleted(taskId)
 					changed = true
 				}
 			}
@@ -375,6 +393,7 @@ export class TaskHistoryStore {
 				// File doesn't exist, write it
 				await safeWriteJson(filePath, item)
 				this.cache.set(item.id, item)
+				this.markDirty(item.id)
 			}
 		}
 
@@ -391,10 +410,13 @@ export class TaskHistoryStore {
 		const indexPath = await this.getIndexPath()
 
 		try {
+			// Stat before reading: if the file changes in between, the stale stat only forces a re-read.
+			const loaded = await fs.stat(indexPath)
 			const raw = await fs.readFile(indexPath, "utf8")
 			const index: HistoryIndex = JSON.parse(raw)
 
 			if (index.version === 1 && Array.isArray(index.entries)) {
+				this.lastWrittenIndex = { mtimeMs: loaded.mtimeMs, size: loaded.size, entries: index.entries }
 				for (const entry of index.entries) {
 					if (entry.id) {
 						this.cache.set(entry.id, entry)
@@ -407,18 +429,177 @@ export class TaskHistoryStore {
 		}
 	}
 
+	private markDirty(taskId: string): void {
+		this.deletedIds.delete(taskId)
+		this.reconciledIds.delete(taskId)
+		this.dirtyIds.add(taskId)
+	}
+
+	private markDeleted(taskId: string): void {
+		this.dirtyIds.delete(taskId)
+		this.reconciledIds.delete(taskId)
+		this.deletedIds.add(taskId)
+	}
+
+	private markReconciled(taskId: string): void {
+		this.deletedIds.delete(taskId)
+		this.dirtyIds.delete(taskId)
+		this.reconciledIds.add(taskId)
+	}
+
 	/**
-	 * Write the full index to disk.
+	 * Merge this window's changed IDs into the on-disk index.
+	 *
+	 * 1. Nothing changed locally: no write, so an idle window never overwrites another window's index.
+	 * 2. Disk index is valid v1: start from its entries, drop `deletedIds`, set `dirtyIds` from the
+	 *    cache, and add `reconciledIds` only where the disk index has no entry for that ID.
+	 * 3. Disk index missing, unparsable or not v1: write the full cache (existing rebuild behavior).
+	 * 4. Any other read error: fail the write, so a possibly stale cache never replaces a valid index.
+	 *
+	 * Runs on its own queue, not `withLock()`, so saves do not wait for it. The sets and cached items
+	 * are captured synchronously, so IDs marked while the write is in flight stay marked for the next
+	 * write. On failure the captured IDs are restored; the next mutation or flush retries.
 	 */
-	private async writeIndex(): Promise<void> {
-		const indexPath = await this.getIndexPath()
-		const index: HistoryIndex = {
-			version: 1,
-			updatedAt: Date.now(),
-			entries: this.getAll(),
+	private writeIndex(): Promise<void> {
+		const result = this.indexWriteChain.then(() => this.mergeIndexOnce())
+		this.indexWriteChain = result.catch(() => {})
+		return result
+	}
+
+	private async mergeIndexOnce(): Promise<void> {
+		if (this.dirtyIds.size === 0 && this.deletedIds.size === 0 && this.reconciledIds.size === 0) {
+			return
 		}
 
-		await safeWriteJson(indexPath, index)
+		const capturedDirtyIds = this.dirtyIds
+		const capturedDeletedIds = this.deletedIds
+		const capturedReconciledIds = this.reconciledIds
+		this.dirtyIds = new Set()
+		this.deletedIds = new Set()
+		this.reconciledIds = new Set()
+		const dirtyItems = this.collectCachedItems(capturedDirtyIds)
+		const reconciledItems = this.collectCachedItems(capturedReconciledIds)
+		const fullCacheSnapshot = this.getAll()
+
+		try {
+			await this.withIndexMergeLock(async (indexPath) => {
+				const diskEntries = await this.readIndexEntriesCached(indexPath)
+				let entries: HistoryItem[]
+				if (diskEntries) {
+					const merged = new Map<string, HistoryItem>()
+					for (const entry of diskEntries) {
+						if (entry.id && !capturedDeletedIds.has(entry.id)) {
+							merged.set(entry.id, entry)
+						}
+					}
+					for (const [taskId, item] of reconciledItems) {
+						if (!merged.has(taskId)) {
+							merged.set(taskId, item)
+						}
+					}
+					for (const [taskId, item] of dirtyItems) {
+						merged.set(taskId, item)
+					}
+					entries = Array.from(merged.values()).sort((a, b) => b.ts - a.ts)
+				} else {
+					entries = fullCacheSnapshot
+				}
+
+				const index: HistoryIndex = { version: 1, updatedAt: Date.now(), entries }
+				this.lastWrittenIndex = null
+				await safeWriteJson(indexPath, index)
+				const written = await fs.stat(indexPath)
+				this.lastWrittenIndex = { mtimeMs: written.mtimeMs, size: written.size, entries }
+			})
+		} catch (err) {
+			for (const taskId of capturedDirtyIds) {
+				if (!this.deletedIds.has(taskId) && !this.reconciledIds.has(taskId)) {
+					this.dirtyIds.add(taskId)
+				}
+			}
+			for (const taskId of capturedDeletedIds) {
+				if (!this.dirtyIds.has(taskId) && !this.reconciledIds.has(taskId)) {
+					this.deletedIds.add(taskId)
+				}
+			}
+			for (const taskId of capturedReconciledIds) {
+				if (!this.dirtyIds.has(taskId) && !this.deletedIds.has(taskId)) {
+					this.reconciledIds.add(taskId)
+				}
+			}
+			throw err
+		}
+	}
+
+	private collectCachedItems(taskIds: Set<string>): Map<string, HistoryItem> {
+		const items = new Map<string, HistoryItem>()
+		for (const taskId of taskIds) {
+			const item = this.cache.get(taskId)
+			if (item) {
+				items.set(taskId, item)
+			}
+		}
+		return items
+	}
+
+	private async readIndexEntriesCached(indexPath: string): Promise<HistoryItem[] | null> {
+		if (this.lastWrittenIndex) {
+			const current = await fs.stat(indexPath).catch(() => null)
+			if (
+				current &&
+				current.mtimeMs === this.lastWrittenIndex.mtimeMs &&
+				current.size === this.lastWrittenIndex.size
+			) {
+				return this.lastWrittenIndex.entries
+			}
+		}
+		return this.readIndexEntries(indexPath)
+	}
+
+	private async readIndexEntries(indexPath: string): Promise<HistoryItem[] | null> {
+		let raw: string
+		try {
+			raw = await fs.readFile(indexPath, "utf8")
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+				return null
+			}
+			throw err
+		}
+		try {
+			const index: HistoryIndex = JSON.parse(raw)
+			return index.version === 1 && Array.isArray(index.entries) ? index.entries : null
+		} catch {
+			return null
+		}
+	}
+
+	/**
+	 * Cross-process lock around read-merge-write. It cannot lock `_index.json` itself because
+	 * `safeWriteJson` locks that path. The `_` prefix keeps the `.lock` directory out of reconcile.
+	 */
+	private async withIndexMergeLock(fn: (indexPath: string) => Promise<void>): Promise<void> {
+		const tasksDir = await this.getTasksDir()
+		await fs.mkdir(tasksDir, { recursive: true })
+		const lockTarget = path.join(tasksDir, TaskHistoryStore.INDEX_MERGE_LOCK_NAME)
+		// Same options as safeWriteJson; realpath must be false because the target file never exists.
+		const releaseLock = await lockfile.lock(lockTarget, {
+			stale: 31000,
+			update: 10000,
+			realpath: false,
+			retries: { retries: 5, factor: 2, minTimeout: 100, maxTimeout: 1000 },
+			onCompromised: (err) => {
+				console.error(`[TaskHistoryStore] Index merge lock was compromised:`, err)
+				throw err
+			},
+		})
+		try {
+			await fn(path.join(tasksDir, GlobalFileNames.historyIndex))
+		} finally {
+			await releaseLock().catch((err) => {
+				console.error("[TaskHistoryStore] Failed to release index merge lock:", err)
+			})
+		}
 	}
 
 	/**
