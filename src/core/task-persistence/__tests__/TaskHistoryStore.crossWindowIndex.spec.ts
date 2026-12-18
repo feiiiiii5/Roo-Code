@@ -15,13 +15,19 @@ vi.mock("../../../utils/storage", () => ({
 	getStorageBasePath: vi.fn().mockImplementation((defaultPath: string) => defaultPath),
 }))
 
-const indexReadFailure = vi.hoisted(() => ({ error: null as NodeJS.ErrnoException | null }))
+const indexReadHook = vi.hoisted(() => ({
+	error: null as NodeJS.ErrnoException | null,
+	count: 0,
+}))
 
 vi.mock("fs/promises", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("fs/promises")>()
 	const readFile = (async (...args: Parameters<typeof actual.readFile>) => {
-		if (indexReadFailure.error && String(args[0]).endsWith("_index.json")) {
-			throw indexReadFailure.error
+		if (String(args[0]).endsWith("_index.json")) {
+			indexReadHook.count++
+			if (indexReadHook.error) {
+				throw indexReadHook.error
+			}
 		}
 		return actual.readFile(...args)
 	}) as typeof actual.readFile
@@ -69,7 +75,8 @@ describe("TaskHistoryStore cross-window index integrity", () => {
 	})
 
 	afterEach(async () => {
-		indexReadFailure.error = null
+		indexReadHook.error = null
+		indexReadHook.count = 0
 		storeA.dispose()
 		storeB.dispose()
 		await new Promise((resolve) => setTimeout(resolve, 50))
@@ -222,7 +229,8 @@ describe("TaskHistoryStore cross-window index integrity", () => {
 
 		await storeA.updateIfPresent("task-1", () => ({ status: "completed" }))
 		await storeA.flushIndex()
-		await storeB.flushIndex()
+		storeB.dispose()
+		await (storeB as unknown as { indexWriteChain: Promise<void> }).indexWriteChain
 
 		const entries = await readIndexEntries()
 		expect(entries.get("task-1")).toMatchObject({ status: "completed" })
@@ -248,21 +256,63 @@ describe("TaskHistoryStore cross-window index integrity", () => {
 		const releaseExternalLock = await lockfile.lock(path.join(tmpDir, "tasks", "_index.merge"), {
 			realpath: false,
 		})
-		const blockedFlush = storeA.flushIndex()
-		await new Promise((resolve) => setTimeout(resolve, 25))
+		try {
+			let flushFinished = false
+			const blockedFlush = storeA.flushIndex().finally(() => {
+				flushFinished = true
+			})
+			await new Promise((resolve) => setTimeout(resolve, 25))
 
-		let saveFinished = false
-		const save = storeA.upsert(makeHistoryItem({ id: "task-2" })).then(() => {
-			saveFinished = true
-		})
-		await new Promise((resolve) => setTimeout(resolve, 300))
-		expect(saveFinished).toBe(true)
+			const save = storeA.upsert(makeHistoryItem({ id: "task-2" }))
+			const winner = await Promise.race([
+				save.then(() => "save" as const),
+				blockedFlush.then(
+					() => "flush" as const,
+					() => "flush-failed" as const,
+				),
+			])
+			expect(winner).toBe("save")
+			expect(flushFinished).toBe(false)
 
-		await releaseExternalLock()
-		await Promise.all([blockedFlush, save])
+			await releaseExternalLock()
+			await blockedFlush
+		} finally {
+			await releaseExternalLock().catch(() => {})
+		}
+
 		await storeA.flushIndex()
 		const entries = await readIndexEntries()
 		expect([...entries.keys()].sort()).toEqual(["task-1", "task-2"])
+	})
+
+	it("reuses the cached index when unchanged on disk and invalidates it after another window writes", async () => {
+		await seedTasks(makeHistoryItem({ id: "task-1" }))
+		await storeA.initialize()
+		await storeB.initialize()
+
+		// First flush on an unchanged index reuses the entries loaded at initialize() without re-reading.
+		indexReadHook.count = 0
+		await storeA.upsert(makeHistoryItem({ id: "task-a1" }))
+		await storeA.flushIndex()
+		expect(indexReadHook.count).toBe(0)
+
+		// Second flush from the same window reuses lastWrittenIndex without re-reading.
+		await storeA.upsert(makeHistoryItem({ id: "task-a2" }))
+		await storeA.flushIndex()
+		expect(indexReadHook.count).toBe(0)
+
+		// Window B writes a new task, changing the on-disk index.
+		await storeB.upsert(makeHistoryItem({ id: "task-b1" }))
+		await storeB.flushIndex()
+
+		// Window A must detect the changed index, re-read it, and keep task-b1.
+		indexReadHook.count = 0
+		await storeA.upsert(makeHistoryItem({ id: "task-a3" }))
+		await storeA.flushIndex()
+		expect(indexReadHook.count).toBe(1)
+
+		const entries = await readIndexEntries()
+		expect([...entries.keys()].sort()).toEqual(["task-1", "task-a1", "task-a2", "task-a3", "task-b1"])
 	})
 
 	it("does not replace a valid index with the full cache when the index read fails", async () => {
@@ -272,9 +322,9 @@ describe("TaskHistoryStore cross-window index integrity", () => {
 		await createTaskInA("task-other")
 
 		await storeB.upsert(makeHistoryItem({ id: "task-2" }))
-		indexReadFailure.error = Object.assign(new Error("simulated read failure"), { code: "EBUSY" })
+		indexReadHook.error = Object.assign(new Error("simulated read failure"), { code: "EBUSY" })
 		await expect(storeB.flushIndex()).rejects.toThrow("simulated read failure")
-		indexReadFailure.error = null
+		indexReadHook.error = null
 
 		let entries = await readIndexEntries()
 		expect(entries.has("task-other")).toBe(true)
