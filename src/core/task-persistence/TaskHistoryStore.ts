@@ -48,6 +48,8 @@ export class TaskHistoryStore {
 	private readonly onWrite?: (items: HistoryItem[]) => Promise<void>
 	private cache: Map<string, HistoryItem> = new Map()
 	private writeLock: Promise<void> = Promise.resolve()
+	// Separate from writeLock so task saves never wait on a slow index write.
+	private indexWriteChain: Promise<void> = Promise.resolve()
 	private indexWriteTimer: ReturnType<typeof setTimeout> | null = null
 	private fsWatcher: fsSync.FSWatcher | null = null
 	private reconcileTimer: ReturnType<typeof setTimeout> | null = null
@@ -55,6 +57,10 @@ export class TaskHistoryStore {
 	// IDs this window changed since the last successful index write; only these are merged into the disk index.
 	private dirtyIds = new Set<string>()
 	private deletedIds = new Set<string>()
+	// Reconcile copies may be older than another window's entry, so they only fill gaps in the disk index.
+	private reconciledIds = new Set<string>()
+	// Entries this window last wrote, reused while the index file is unchanged to skip re-parsing it.
+	private lastWrittenIndex: { mtimeMs: number; size: number; entries: HistoryItem[] } | null = null
 
 	/**
 	 * Promise that resolves when initialization is complete.
@@ -300,7 +306,7 @@ export class TaskHistoryStore {
 						const item = await this.readTaskFile(taskId)
 						if (item) {
 							this.cache.set(taskId, item)
-							this.markDirty(taskId)
+							this.markReconciled(taskId)
 							changed = true
 						}
 					} catch {
@@ -404,10 +410,13 @@ export class TaskHistoryStore {
 		const indexPath = await this.getIndexPath()
 
 		try {
+			// Stat before reading: if the file changes in between, the stale stat only forces a re-read.
+			const loaded = await fs.stat(indexPath)
 			const raw = await fs.readFile(indexPath, "utf8")
 			const index: HistoryIndex = JSON.parse(raw)
 
 			if (index.version === 1 && Array.isArray(index.entries)) {
+				this.lastWrittenIndex = { mtimeMs: loaded.mtimeMs, size: loaded.size, entries: index.entries }
 				for (const entry of index.entries) {
 					if (entry.id) {
 						this.cache.set(entry.id, entry)
@@ -422,85 +431,143 @@ export class TaskHistoryStore {
 
 	private markDirty(taskId: string): void {
 		this.deletedIds.delete(taskId)
+		this.reconciledIds.delete(taskId)
 		this.dirtyIds.add(taskId)
 	}
 
 	private markDeleted(taskId: string): void {
 		this.dirtyIds.delete(taskId)
+		this.reconciledIds.delete(taskId)
 		this.deletedIds.add(taskId)
+	}
+
+	private markReconciled(taskId: string): void {
+		this.deletedIds.delete(taskId)
+		this.dirtyIds.delete(taskId)
+		this.reconciledIds.add(taskId)
 	}
 
 	/**
 	 * Merge this window's changed IDs into the on-disk index.
 	 *
 	 * 1. Nothing changed locally: no write, so an idle window never overwrites another window's index.
-	 * 2. Disk index is valid v1: start from its entries, drop `deletedIds`, set `dirtyIds` from the cache.
-	 * 3. Disk index missing, unreadable or not v1: write the full cache (existing rebuild behavior).
+	 * 2. Disk index is valid v1: start from its entries, drop `deletedIds`, set `dirtyIds` from the
+	 *    cache, and add `reconciledIds` only where the disk index has no entry for that ID.
+	 * 3. Disk index missing, unparsable or not v1: write the full cache (existing rebuild behavior).
+	 * 4. Any other read error: fail the write, so a possibly stale cache never replaces a valid index.
 	 *
-	 * The sets are swapped out before any await, so IDs marked while the write is in flight (for
-	 * example by migration, which runs outside `withLock()`) stay marked for the next write. On
-	 * failure the captured IDs are restored; the next mutation or flush retries.
+	 * Runs on its own queue, not `withLock()`, so saves do not wait for it. The sets and cached items
+	 * are captured synchronously, so IDs marked while the write is in flight stay marked for the next
+	 * write. On failure the captured IDs are restored; the next mutation or flush retries.
 	 */
 	private writeIndex(): Promise<void> {
-		return this.withLock("writeIndex", async () => {
-			if (this.dirtyIds.size === 0 && this.deletedIds.size === 0) {
-				return
-			}
+		const result = this.indexWriteChain.then(() => this.mergeIndexOnce())
+		this.indexWriteChain = result.catch(() => {})
+		return result
+	}
 
-			const capturedDirtyIds = this.dirtyIds
-			const capturedDeletedIds = this.deletedIds
-			this.dirtyIds = new Set()
-			this.deletedIds = new Set()
-			const dirtyItems = new Map<string, HistoryItem>()
-			for (const taskId of capturedDirtyIds) {
-				const item = this.cache.get(taskId)
-				if (item) {
-					dirtyItems.set(taskId, item)
-				}
-			}
-			const fullCacheSnapshot = this.getAll()
+	private async mergeIndexOnce(): Promise<void> {
+		if (this.dirtyIds.size === 0 && this.deletedIds.size === 0 && this.reconciledIds.size === 0) {
+			return
+		}
 
-			try {
-				await this.withIndexMergeLock(async (indexPath) => {
-					const diskEntries = await this.readIndexEntries(indexPath)
-					let entries: HistoryItem[]
-					if (diskEntries) {
-						const merged = new Map<string, HistoryItem>()
-						for (const entry of diskEntries) {
-							if (entry.id && !capturedDeletedIds.has(entry.id)) {
-								merged.set(entry.id, entry)
-							}
+		const capturedDirtyIds = this.dirtyIds
+		const capturedDeletedIds = this.deletedIds
+		const capturedReconciledIds = this.reconciledIds
+		this.dirtyIds = new Set()
+		this.deletedIds = new Set()
+		this.reconciledIds = new Set()
+		const dirtyItems = this.collectCachedItems(capturedDirtyIds)
+		const reconciledItems = this.collectCachedItems(capturedReconciledIds)
+		const fullCacheSnapshot = this.getAll()
+
+		try {
+			await this.withIndexMergeLock(async (indexPath) => {
+				const diskEntries = await this.readIndexEntriesCached(indexPath)
+				let entries: HistoryItem[]
+				if (diskEntries) {
+					const merged = new Map<string, HistoryItem>()
+					for (const entry of diskEntries) {
+						if (entry.id && !capturedDeletedIds.has(entry.id)) {
+							merged.set(entry.id, entry)
 						}
-						for (const [taskId, item] of dirtyItems) {
+					}
+					for (const [taskId, item] of reconciledItems) {
+						if (!merged.has(taskId)) {
 							merged.set(taskId, item)
 						}
-						entries = Array.from(merged.values()).sort((a, b) => b.ts - a.ts)
-					} else {
-						entries = fullCacheSnapshot
 					}
+					for (const [taskId, item] of dirtyItems) {
+						merged.set(taskId, item)
+					}
+					entries = Array.from(merged.values()).sort((a, b) => b.ts - a.ts)
+				} else {
+					entries = fullCacheSnapshot
+				}
 
-					const index: HistoryIndex = { version: 1, updatedAt: Date.now(), entries }
-					await safeWriteJson(indexPath, index)
-				})
-			} catch (err) {
-				for (const taskId of capturedDirtyIds) {
-					if (!this.deletedIds.has(taskId)) {
-						this.dirtyIds.add(taskId)
-					}
+				const index: HistoryIndex = { version: 1, updatedAt: Date.now(), entries }
+				this.lastWrittenIndex = null
+				await safeWriteJson(indexPath, index)
+				const written = await fs.stat(indexPath)
+				this.lastWrittenIndex = { mtimeMs: written.mtimeMs, size: written.size, entries }
+			})
+		} catch (err) {
+			for (const taskId of capturedDirtyIds) {
+				if (!this.deletedIds.has(taskId) && !this.reconciledIds.has(taskId)) {
+					this.dirtyIds.add(taskId)
 				}
-				for (const taskId of capturedDeletedIds) {
-					if (!this.dirtyIds.has(taskId)) {
-						this.deletedIds.add(taskId)
-					}
-				}
-				throw err
 			}
-		})
+			for (const taskId of capturedDeletedIds) {
+				if (!this.dirtyIds.has(taskId) && !this.reconciledIds.has(taskId)) {
+					this.deletedIds.add(taskId)
+				}
+			}
+			for (const taskId of capturedReconciledIds) {
+				if (!this.dirtyIds.has(taskId) && !this.deletedIds.has(taskId)) {
+					this.reconciledIds.add(taskId)
+				}
+			}
+			throw err
+		}
+	}
+
+	private collectCachedItems(taskIds: Set<string>): Map<string, HistoryItem> {
+		const items = new Map<string, HistoryItem>()
+		for (const taskId of taskIds) {
+			const item = this.cache.get(taskId)
+			if (item) {
+				items.set(taskId, item)
+			}
+		}
+		return items
+	}
+
+	private async readIndexEntriesCached(indexPath: string): Promise<HistoryItem[] | null> {
+		if (this.lastWrittenIndex) {
+			const current = await fs.stat(indexPath).catch(() => null)
+			if (
+				current &&
+				current.mtimeMs === this.lastWrittenIndex.mtimeMs &&
+				current.size === this.lastWrittenIndex.size
+			) {
+				return this.lastWrittenIndex.entries
+			}
+		}
+		return this.readIndexEntries(indexPath)
 	}
 
 	private async readIndexEntries(indexPath: string): Promise<HistoryItem[] | null> {
+		let raw: string
 		try {
-			const index: HistoryIndex = JSON.parse(await fs.readFile(indexPath, "utf8"))
+			raw = await fs.readFile(indexPath, "utf8")
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+				return null
+			}
+			throw err
+		}
+		try {
+			const index: HistoryIndex = JSON.parse(raw)
 			return index.version === 1 && Array.isArray(index.entries) ? index.entries : null
 		} catch {
 			return null

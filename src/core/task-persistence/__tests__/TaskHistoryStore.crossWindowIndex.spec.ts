@@ -15,6 +15,19 @@ vi.mock("../../../utils/storage", () => ({
 	getStorageBasePath: vi.fn().mockImplementation((defaultPath: string) => defaultPath),
 }))
 
+const indexReadFailure = vi.hoisted(() => ({ error: null as NodeJS.ErrnoException | null }))
+
+vi.mock("fs/promises", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("fs/promises")>()
+	const readFile = (async (...args: Parameters<typeof actual.readFile>) => {
+		if (indexReadFailure.error && String(args[0]).endsWith("_index.json")) {
+			throw indexReadFailure.error
+		}
+		return actual.readFile(...args)
+	}) as typeof actual.readFile
+	return { ...actual, default: { ...actual, readFile }, readFile }
+})
+
 function makeHistoryItem(overrides: Partial<HistoryItem> & { id: string }): HistoryItem {
 	return {
 		number: 1,
@@ -56,6 +69,7 @@ describe("TaskHistoryStore cross-window index integrity", () => {
 	})
 
 	afterEach(async () => {
+		indexReadFailure.error = null
 		storeA.dispose()
 		storeB.dispose()
 		await new Promise((resolve) => setTimeout(resolve, 50))
@@ -173,6 +187,102 @@ describe("TaskHistoryStore cross-window index integrity", () => {
 
 		const entries = await readIndexEntries()
 		expect([...entries.keys()].sort()).toEqual(["task-1", "task-2"])
+	})
+
+	async function createTaskInA(taskId: string): Promise<void> {
+		await storeA.upsert(makeHistoryItem({ id: taskId, status: "active" }))
+		await storeA.flushIndex()
+	}
+
+	it("#144: a busy window's reconciled copy does not overwrite the creator's newer entry", async () => {
+		await storeA.initialize()
+		await storeB.initialize()
+
+		await storeA.upsert(makeHistoryItem({ id: "task-1", status: "active" }))
+		await storeB.reconcile()
+		await storeA.updateIfPresent("task-1", () => ({ status: "completed" }))
+		await storeA.flushIndex()
+		await storeB.upsert(makeHistoryItem({ id: "task-2" }))
+		await storeB.flushIndex()
+
+		const entries = await readIndexEntries()
+		expect(entries.get("task-1")).toMatchObject({ status: "completed" })
+		expect(entries.has("task-2")).toBe(true)
+	})
+
+	it("#144: a reconciled copy kept after a failed write does not overwrite the creator's entry on close", async () => {
+		await storeA.initialize()
+		await storeB.initialize()
+
+		await createTaskInA("task-1")
+		await storeB.reconcile()
+
+		vi.mocked(getStorageBasePath).mockRejectedValueOnce(new Error("simulated index write failure"))
+		await expect(storeB.flushIndex()).rejects.toThrow("simulated index write failure")
+
+		await storeA.updateIfPresent("task-1", () => ({ status: "completed" }))
+		await storeA.flushIndex()
+		await storeB.flushIndex()
+
+		const entries = await readIndexEntries()
+		expect(entries.get("task-1")).toMatchObject({ status: "completed" })
+	})
+
+	it("adds a reconciled task that is missing from the disk index", async () => {
+		await seedTasks(makeHistoryItem({ id: "task-1" }))
+		await fs.writeFile(
+			path.join(tmpDir, "tasks", "_index.json"),
+			JSON.stringify({ version: 1, updatedAt: Date.now(), entries: [] }),
+		)
+		await storeB.initialize()
+		await storeB.flushIndex()
+
+		const entries = await readIndexEntries()
+		expect(entries.has("task-1")).toBe(true)
+	})
+
+	it("does not make task saves wait for an in-flight index write", async () => {
+		await storeA.initialize()
+		await storeA.upsert(makeHistoryItem({ id: "task-1" }))
+
+		const releaseExternalLock = await lockfile.lock(path.join(tmpDir, "tasks", "_index.merge"), {
+			realpath: false,
+		})
+		const blockedFlush = storeA.flushIndex()
+		await new Promise((resolve) => setTimeout(resolve, 25))
+
+		let saveFinished = false
+		const save = storeA.upsert(makeHistoryItem({ id: "task-2" })).then(() => {
+			saveFinished = true
+		})
+		await new Promise((resolve) => setTimeout(resolve, 300))
+		expect(saveFinished).toBe(true)
+
+		await releaseExternalLock()
+		await Promise.all([blockedFlush, save])
+		await storeA.flushIndex()
+		const entries = await readIndexEntries()
+		expect([...entries.keys()].sort()).toEqual(["task-1", "task-2"])
+	})
+
+	it("does not replace a valid index with the full cache when the index read fails", async () => {
+		await seedTasks(makeHistoryItem({ id: "task-1" }))
+		await storeB.initialize()
+		await storeA.initialize()
+		await createTaskInA("task-other")
+
+		await storeB.upsert(makeHistoryItem({ id: "task-2" }))
+		indexReadFailure.error = Object.assign(new Error("simulated read failure"), { code: "EBUSY" })
+		await expect(storeB.flushIndex()).rejects.toThrow("simulated read failure")
+		indexReadFailure.error = null
+
+		let entries = await readIndexEntries()
+		expect(entries.has("task-other")).toBe(true)
+		expect(entries.has("task-2")).toBe(false)
+
+		await storeB.flushIndex()
+		entries = await readIndexEntries()
+		expect([...entries.keys()].sort()).toEqual(["task-1", "task-2", "task-other"])
 	})
 
 	it("restores dirty and deleted IDs after a failed index write so the next flush persists them", async () => {
