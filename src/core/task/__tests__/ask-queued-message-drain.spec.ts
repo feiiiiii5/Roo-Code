@@ -71,4 +71,37 @@ describe("Task.ask queued message drain", () => {
 		expect((task as any).messageQueueService.isEmpty()).toBe(false)
 		expect((task as any).messageQueueService.messages[0]?.text).toBe("1+1=?")
 	})
+
+	it.each([
+		["command", "npm test"],
+		["use_mcp_server", "{}"],
+	] as const)("marks %s ask as isAnswered when draining a queued message", async (type, text) => {
+		const task = Object.create(Task.prototype) as Task
+		;(task as any).abort = false
+		;(task as any).clineMessages = []
+		;(task as any).askResponse = undefined
+		;(task as any).askResponseText = undefined
+		;(task as any).askResponseImages = undefined
+		;(task as any).lastMessageTs = undefined
+
+		const { MessageQueueService } = await import("../../message-queue/MessageQueueService")
+		;(task as any).messageQueueService = new MessageQueueService()
+		;(task as any).addToClineMessages = vi.fn(async (message: unknown) => {
+			;(task as any).clineMessages.push(message)
+		})
+		;(task as any).saveClineMessages = vi.fn(async () => true)
+		;(task as any).updateClineMessage = vi.fn(async () => {})
+		;(task as any).cancelAutoApprovalTimeout = vi.fn(() => {})
+		;(task as any).checkpointSave = vi.fn(async () => {})
+		;(task as any).emit = vi.fn()
+		;(task as any).providerRef = { deref: () => undefined }
+		;(task as any).messageQueueService.addMessage("Approval context")
+
+		const result = await task.ask(type, text, false)
+
+		expect(result).toMatchObject({ response: "yesButtonClicked", text: "Approval context" })
+		expect((task as any).clineMessages).toHaveLength(1)
+		expect((task as any).clineMessages[0].isAnswered).toBe(true)
+		expect((task as any).saveClineMessages).toHaveBeenCalled()
+	})
 })

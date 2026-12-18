@@ -1555,11 +1555,15 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			}
 		}
 
-		// Mark the last tool-approval ask as answered when user approves (or auto-approval)
+		// Mark the last approval ask as answered when user approves (or auto-approval) so
+		// external monitors reading ui_messages.json don't see it as still awaiting approval.
 		if (askResponse === "yesButtonClicked") {
 			const lastToolAskIndex = findLastIndex(
 				this.clineMessages,
-				(msg) => msg.type === "ask" && msg.ask === "tool" && !msg.isAnswered,
+				(msg) =>
+					msg.type === "ask" &&
+					(msg.ask === "tool" || msg.ask === "command" || msg.ask === "use_mcp_server") &&
+					!msg.isAnswered,
 			)
 			if (lastToolAskIndex !== -1) {
 				this.clineMessages[lastToolAskIndex].isAnswered = true
