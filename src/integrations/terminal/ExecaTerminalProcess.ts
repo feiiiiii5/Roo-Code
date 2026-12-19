@@ -1,15 +1,27 @@
 import { execa, ExecaError } from "execa"
-import psTree from "ps-tree"
 import process from "process"
 
 import type { RooTerminal } from "./types"
 import { BaseTerminal } from "./BaseTerminal"
 import { BaseTerminalProcess } from "./BaseTerminalProcess"
+import { getDescendants, killProcessTree, type ProcessInfo } from "./processTree"
+
+function errorMessage(error: unknown): string {
+	return error instanceof Error ? error.message : String(error)
+}
+
+export function selectCommandPid(shellPid: number, descendants: ProcessInfo[]): number {
+	const command = descendants.find((info) => info.parentPid === shellPid && info.name.toLowerCase() !== "conhost.exe")
+
+	return command?.pid ?? shellPid
+}
 
 export class ExecaTerminalProcess extends BaseTerminalProcess {
 	private terminalRef: WeakRef<RooTerminal>
 	private aborted = false
 	private pid?: number
+	private shellPid?: number
+	private spawnedAtMs?: number
 	private subprocess?: ReturnType<typeof execa>
 	private pidUpdatePromise?: Promise<void>
 
@@ -39,6 +51,8 @@ export class ExecaTerminalProcess extends BaseTerminalProcess {
 		try {
 			this.isHot = true
 
+			// Taken before spawning so children created milliseconds after the shell pass the age filter.
+			this.spawnedAtMs = Date.now()
 			this.subprocess = execa({
 				shell: BaseTerminal.getExecaShellPath() || true,
 				cwd: this.terminal.getCurrentWorkingDirectory(),
@@ -54,24 +68,23 @@ export class ExecaTerminalProcess extends BaseTerminalProcess {
 			})`${command}`
 
 			this.pid = this.subprocess.pid
+			this.shellPid = this.subprocess.pid
 
 			// When using shell: true, the PID is for the shell, not the actual command
-			// Find the actual command PID after a small delay
-			if (this.pid) {
-				this.pidUpdatePromise = new Promise<void>((resolve) => {
-					setTimeout(() => {
-						psTree(this.pid!, (err, children) => {
-							if (!err && children.length > 0) {
-								// Update PID to the first child (the actual command)
-								const actualPid = parseInt(children[0].PID)
-								if (!isNaN(actualPid)) {
-									this.pid = actualPid
-								}
-							}
-							resolve()
-						})
-					}, 100)
-				})
+			const shellPid = this.shellPid
+			if (shellPid) {
+				this.pidUpdatePromise = new Promise<void>((resolve) => setTimeout(resolve, 100))
+					.then(() => getDescendants(shellPid))
+					.then((descendants) => {
+						if (!this.aborted) {
+							this.pid = selectCommandPid(shellPid, descendants)
+						}
+					})
+					.catch((error) => {
+						console.error(
+							`[ExecaTerminalProcess#run] Failed to get process tree for PID ${shellPid}: ${errorMessage(error)}`,
+						)
+					})
 			}
 
 			const rawStream = this.subprocess.iterable({ from: "all", preserveNewlines: true })
@@ -162,61 +175,48 @@ export class ExecaTerminalProcess extends BaseTerminalProcess {
 	public override abort() {
 		this.aborted = true
 
-		// Function to perform the kill operations
-		const performKill = () => {
-			// Try to kill using the subprocess object
-			if (this.subprocess) {
+		const subprocess = this.subprocess
+		const commandPid = this.pid
+		const rootExited = !subprocess || subprocess.exitCode !== null || subprocess.signalCode !== null
+
+		// Root-only kills run after the tree kill so they cannot remove the root before it is walked.
+		const performBackstopKills = () => {
+			if (subprocess) {
 				try {
-					this.subprocess.kill("SIGKILL")
+					subprocess.kill("SIGKILL")
 				} catch (e) {
-					console.warn(
-						`[ExecaTerminalProcess#abort] Failed to kill subprocess: ${e instanceof Error ? e.message : String(e)}`,
-					)
+					console.warn(`[ExecaTerminalProcess#abort] Failed to kill subprocess: ${errorMessage(e)}`)
 				}
 			}
 
-			// Kill the stored PID (which should be the actual command after our update)
-			if (this.pid) {
+			if (commandPid) {
 				try {
-					process.kill(this.pid, "SIGKILL")
+					process.kill(commandPid, "SIGKILL")
 				} catch (e) {
-					console.warn(
-						`[ExecaTerminalProcess#abort] Failed to kill process ${this.pid}: ${e instanceof Error ? e.message : String(e)}`,
-					)
-				}
-			}
-		}
-
-		// If PID update is in progress, wait for it before killing
-		if (this.pidUpdatePromise) {
-			this.pidUpdatePromise.then(performKill).catch(() => performKill())
-		} else {
-			performKill()
-		}
-
-		// Continue with the rest of the abort logic
-		if (this.pid) {
-			// Also check for any child processes
-			psTree(this.pid, async (err, children) => {
-				if (!err) {
-					const pids = children.map((p) => parseInt(p.PID))
-
-					for (const pid of pids) {
-						try {
-							process.kill(pid, "SIGKILL")
-						} catch (e) {
-							console.warn(
-								`[ExecaTerminalProcess#abort] Failed to send SIGKILL to child PID ${pid}: ${e instanceof Error ? e.message : String(e)}`,
-							)
-						}
+					// The tree kill normally already removed it, so ESRCH is the success path.
+					if ((e as NodeJS.ErrnoException)?.code !== "ESRCH") {
+						console.warn(
+							`[ExecaTerminalProcess#abort] Failed to kill process ${commandPid}: ${errorMessage(e)}`,
+						)
 					}
-				} else {
-					console.error(
-						`[ExecaTerminalProcess#abort] Failed to get process tree for PID ${this.pid}: ${err.message}`,
-					)
 				}
-			})
+			}
 		}
+
+		const treeKill = this.shellPid
+			? killProcessTree(this.shellPid, { createdAfterMs: this.spawnedAtMs, commandPid, rootExited })
+			: Promise.resolve()
+
+		treeKill
+			.catch((error) => {
+				console.error(
+					`[ExecaTerminalProcess#abort] Failed to kill process tree for PID ${this.shellPid}: ${errorMessage(error)}`,
+				)
+			})
+			.then(performBackstopKills)
+			.catch((error) => {
+				console.error(`[ExecaTerminalProcess#abort] Backstop kill failed: ${errorMessage(error)}`)
+			})
 	}
 
 	public override hasUnretrievedOutput() {
