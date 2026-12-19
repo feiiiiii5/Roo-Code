@@ -12,17 +12,21 @@ vitest.mock("execa", () => {
 					yield "test output\n"
 				})(),
 			kill: mockKill,
+			exitCode: null,
+			signalCode: null,
 		})
 	})
 	return { execa, ExecaError: class extends Error {} }
 })
 
-vitest.mock("ps-tree", () => ({
-	default: vitest.fn((_: number, cb: any) => cb(null, [])),
+vitest.mock("../processTree", () => ({
+	getDescendants: vitest.fn(async () => []),
+	killProcessTree: vitest.fn(async () => {}),
 }))
 
 import { execa } from "execa"
-import { ExecaTerminalProcess } from "../ExecaTerminalProcess"
+import { getDescendants, killProcessTree } from "../processTree"
+import { ExecaTerminalProcess, selectCommandPid } from "../ExecaTerminalProcess"
 import { BaseTerminal } from "../BaseTerminal"
 import type { RooTerminal } from "../types"
 
@@ -185,6 +189,199 @@ describe("ExecaTerminalProcess", () => {
 
 			expect(terminalProcess["fullOutput"]).toBe("")
 			expect(terminalProcess["lastRetrievedIndex"]).toBe(0)
+		})
+	})
+
+	describe("process tree", () => {
+		const getDescendantsMock = vitest.mocked(getDescendants)
+		const killProcessTreeMock = vitest.mocked(killProcessTree)
+
+		afterEach(() => {
+			getDescendantsMock.mockReset()
+			getDescendantsMock.mockImplementation(async () => [])
+		})
+
+		function primeRunningProcess(subprocessOverrides: Record<string, unknown> = {}) {
+			const subprocess = { kill: vitest.fn(), exitCode: null, signalCode: null, ...subprocessOverrides }
+			terminalProcess["subprocess"] = subprocess as any
+			terminalProcess["shellPid"] = 100
+			terminalProcess["pid"] = 200
+			terminalProcess["spawnedAtMs"] = 5_000
+			return subprocess
+		}
+
+		async function flushPromises() {
+			for (let iter = 0; iter < 10; iter++) {
+				await Promise.resolve()
+			}
+		}
+
+		it("selectCommandPid skips conhost.exe and keeps the shell PID when nothing matches", () => {
+			const descendants = [
+				{ pid: 101, parentPid: 100, name: "CONHOST.EXE" },
+				{ pid: 102, parentPid: 100, name: "node.exe" },
+			]
+			expect(selectCommandPid(100, descendants)).toBe(102)
+			expect(selectCommandPid(100, [{ pid: 101, parentPid: 100, name: "conhost.exe" }])).toBe(100)
+			expect(selectCommandPid(100, [])).toBe(100)
+		})
+
+		it("updates the tracked PID from the launch lookup", async () => {
+			// Persistent, not Once: launch-lookup timers left by earlier tests would consume a Once value.
+			getDescendantsMock.mockResolvedValue([
+				{ pid: 101, parentPid: mockPid, name: "conhost.exe" },
+				{ pid: 102, parentPid: mockPid, name: "node.exe" },
+			])
+
+			await terminalProcess.run("echo test")
+			await terminalProcess["pidUpdatePromise"]
+
+			expect(getDescendantsMock).toHaveBeenCalledWith(mockPid)
+			expect(terminalProcess["pid"]).toBe(102)
+		})
+
+		it("keeps the shell PID and logs when the launch lookup rejects", async () => {
+			getDescendantsMock.mockImplementation(async () => {
+				throw new Error("spawn wmic.exe ENOENT")
+			})
+			const error = vitest.spyOn(console, "error").mockImplementation(() => {})
+
+			await terminalProcess.run("echo test")
+			await expect(terminalProcess["pidUpdatePromise"]).resolves.toBeUndefined()
+
+			expect(terminalProcess["pid"]).toBe(mockPid)
+			expect(error).toHaveBeenCalledWith(expect.stringContaining("spawn wmic.exe ENOENT"))
+			error.mockRestore()
+		})
+
+		it("aborts during an in-flight lookup without waiting for it to settle", async () => {
+			let resolveLookup: (value: any[]) => void = () => {}
+			getDescendantsMock.mockReturnValueOnce(new Promise((resolve) => (resolveLookup = resolve)))
+			primeRunningProcess()
+			terminalProcess["pid"] = 100
+			terminalProcess["pidUpdatePromise"] = getDescendantsMock(100).then(() => {})
+			const kill = vitest.spyOn(process, "kill").mockImplementation((() => true) as typeof process.kill)
+
+			try {
+				terminalProcess.abort()
+
+				expect(killProcessTreeMock).toHaveBeenCalledWith(100, {
+					createdAfterMs: 5_000,
+					commandPid: 100,
+					rootExited: false,
+				})
+				resolveLookup([{ pid: 102, parentPid: 100, name: "node.exe" }])
+				await flushPromises()
+				expect(kill).toHaveBeenCalledWith(100, "SIGKILL")
+			} finally {
+				kill.mockRestore()
+			}
+		})
+
+		it("does not update the PID when the launch lookup resolves after abort", async () => {
+			vitest.useFakeTimers()
+			try {
+				getDescendantsMock.mockResolvedValue([{ pid: 102, parentPid: mockPid, name: "node.exe" }])
+				vitest.spyOn(process, "kill").mockImplementation((() => true) as typeof process.kill)
+
+				const runPromise = terminalProcess.run("echo test")
+				terminalProcess.abort()
+				await vitest.advanceTimersByTimeAsync(200)
+				await runPromise
+				await terminalProcess["pidUpdatePromise"]
+
+				expect(terminalProcess["pid"]).toBe(mockPid)
+			} finally {
+				vitest.useRealTimers()
+				vitest.restoreAllMocks()
+			}
+		})
+
+		it("runs backstop kills only after the tree kill settles", async () => {
+			let settleTreeKill: () => void = () => {}
+			killProcessTreeMock.mockReturnValueOnce(new Promise<void>((resolve) => (settleTreeKill = resolve)))
+			const subprocess = primeRunningProcess()
+			const kill = vitest.spyOn(process, "kill").mockImplementation((() => true) as typeof process.kill)
+
+			terminalProcess.abort()
+			await flushPromises()
+			expect(subprocess.kill).not.toHaveBeenCalled()
+			expect(kill).not.toHaveBeenCalled()
+
+			settleTreeKill()
+			await flushPromises()
+			expect(subprocess.kill).toHaveBeenCalledWith("SIGKILL")
+			expect(kill).toHaveBeenCalledWith(200, "SIGKILL")
+			kill.mockRestore()
+		})
+
+		it("passes rootExited when the shell has exited or the subprocess is cleared", async () => {
+			const kill = vitest.spyOn(process, "kill").mockImplementation((() => true) as typeof process.kill)
+
+			try {
+				primeRunningProcess({ exitCode: 1 })
+				terminalProcess.abort()
+				expect(killProcessTreeMock).toHaveBeenLastCalledWith(100, expect.objectContaining({ rootExited: true }))
+
+				terminalProcess["subprocess"] = undefined
+				terminalProcess.abort()
+				expect(killProcessTreeMock).toHaveBeenLastCalledWith(100, expect.objectContaining({ rootExited: true }))
+				await flushPromises()
+				expect(kill).toHaveBeenCalledWith(200, "SIGKILL")
+			} finally {
+				kill.mockRestore()
+			}
+		})
+
+		it("handles tree-kill and backstop failures without unhandled rejections", async () => {
+			const unhandled = vitest.fn()
+			process.on("unhandledRejection", unhandled)
+			killProcessTreeMock.mockImplementationOnce(async () => {
+				throw new Error("tree failed")
+			})
+			primeRunningProcess({
+				kill: vitest.fn(() => {
+					throw new Error("kill failed")
+				}),
+			})
+			const kill = vitest.spyOn(process, "kill").mockImplementation((() => {
+				throw new Error("ESRCH")
+			}) as typeof process.kill)
+			const error = vitest.spyOn(console, "error").mockImplementation(() => {})
+			const warn = vitest.spyOn(console, "warn").mockImplementation(() => {})
+
+			try {
+				terminalProcess.abort()
+				await new Promise((resolve) => setTimeout(resolve, 10))
+
+				expect(unhandled).not.toHaveBeenCalled()
+				expect(error).toHaveBeenCalledWith(expect.stringContaining("tree failed"))
+				expect(warn).toHaveBeenCalledTimes(2)
+			} finally {
+				process.off("unhandledRejection", unhandled)
+				kill.mockRestore()
+				error.mockRestore()
+				warn.mockRestore()
+			}
+		})
+
+		it("does not warn when the backstop kill finds the command already gone (ESRCH)", async () => {
+			primeRunningProcess()
+			const kill = vitest.spyOn(process, "kill").mockImplementation((() => {
+				throw Object.assign(new Error("kill ESRCH"), { code: "ESRCH" })
+			}) as typeof process.kill)
+			const warn = vitest.spyOn(console, "warn").mockImplementation(() => {})
+
+			try {
+				terminalProcess.abort()
+				await flushPromises()
+
+				expect(kill).toHaveBeenCalledWith(200, "SIGKILL")
+				expect(warn).not.toHaveBeenCalled()
+			} finally {
+				kill.mockRestore()
+				warn.mockRestore()
+			}
 		})
 	})
 })
