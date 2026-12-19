@@ -362,136 +362,76 @@ describe("ChatView - session Resume", () => {
 
 	beforeEach(() => vi.clearAllMocks())
 
+	const expectNoResumeSession = () =>
+		expect(vi.mocked(vscode.postMessage).mock.calls.some(([message]) => message.type === "resumeSession")).toBe(
+			false,
+		)
+	const clickControl = (view: ReturnType<typeof renderChatView>, control: string) =>
+		fireEvent.click(
+			control === "button"
+				? view.getByRole("button", { name: "chat:resumeTask.title" })
+				: view.getByTestId("send-message"),
+		)
+
+	it.each(["button", "send"])("SH-13/14: %s with text and images answers the task on screen", (control) => {
+		const view = renderChatView()
+		hydrate("inspected-parent")
+		const input = view.getByTestId("chat-textarea").querySelector("input")!
+		fireEvent.change(input, { target: { value: "  Continue work  " } })
+		dispatch({ type: "selectedImages", images: [image] })
+		clickControl(view, control)
+		expect(vscode.postMessage).toHaveBeenCalledWith({
+			type: "askResponse",
+			askResponse: "messageResponse",
+			text: "Continue work",
+			images: [image],
+		})
+		expectNoResumeSession()
+		expect(input).toHaveValue("")
+		expect(view.getByTestId("selected-images")).toHaveTextContent("[]")
+	})
+
+	it.each(["button", "send"])("SH-13/14: %s with images only answers with messageResponse", (control) => {
+		const view = renderChatView()
+		hydrate("inspected-parent")
+		dispatch({ type: "selectedImages", images: [image] })
+		clickControl(view, control)
+		expect(vscode.postMessage).toHaveBeenCalledWith({
+			type: "askResponse",
+			askResponse: "messageResponse",
+			text: "",
+			images: [image],
+		})
+		expectNoResumeSession()
+		expect(view.getByTestId("selected-images")).toHaveTextContent("[]")
+	})
+
+	it("SH-13: empty Continue answers with yesButtonClicked", () => {
+		const view = renderChatView()
+		hydrate("inspected-parent")
+		fireEvent.click(view.getByRole("button", { name: "chat:resumeTask.title" }))
+		expect(vscode.postMessage).toHaveBeenCalledWith({ type: "askResponse", askResponse: "yesButtonClicked" })
+		expectNoResumeSession()
+	})
+
 	it.each(["button", "send"])(
-		"SH-13/14: %s keeps the completed-session prompt and draft usable on decline or no answer",
+		"SH-13/14: %s with text in a completed session still answers the task on screen",
 		(control) => {
 			const view = renderChatView()
 			hydrate("root", { sessionCompletedAt: 123 })
 			const input = view.getByTestId("chat-textarea").querySelector("input")!
-			fireEvent.change(input, { target: { value: "  Continue work  " } })
-			dispatch({ type: "selectedImages", images: [image] })
-			const resume = view.getByRole("button", { name: "chat:resumeTask.title" })
-			const send = view.getByTestId("send-message")
-			fireEvent.click(control === "button" ? resume : send)
+			fireEvent.change(input, { target: { value: "Continue anyway" } })
+			clickControl(view, control)
 			expect(vscode.postMessage).toHaveBeenCalledWith({
-				type: "resumeSession",
-				text: "root",
-				input: "Continue work",
-				images: [image],
+				type: "askResponse",
+				askResponse: "messageResponse",
+				text: "Continue anyway",
+				images: [],
 			})
-			expect(vi.mocked(vscode.postMessage).mock.calls.some(([message]) => message.type === "askResponse")).toBe(
-				false,
-			)
-			const expectRetained = () => {
-				expect(input).toHaveValue("  Continue work  ")
-				expect(view.getByTestId("selected-images")).toHaveTextContent(JSON.stringify([image]))
-				expect(input).toHaveAttribute("data-sending-disabled", "false")
-				expect(send).toBeEnabled()
-				expect(resume).toBeEnabled()
-				expect(view.getByRole("button", { name: "chat:terminate.title" })).toBeEnabled()
-			}
-			expectRetained()
-			dispatch({ type: "resumeSessionInputUsed", text: "other-task" })
-			expectRetained()
-			hydrate("root", { sessionCompletedAt: 123 })
-			expectRetained()
-			fireEvent.change(input, { target: { value: "Try again" } })
-			fireEvent.click(resume)
-			expect(vscode.postMessage).toHaveBeenLastCalledWith({
-				type: "resumeSession",
-				text: "root",
-				input: "Try again",
-				images: [image],
-			})
+			expectNoResumeSession()
+			expect(input).toHaveValue("")
 		},
 	)
-
-	it.each(["button", "send"])("SH-15: %s clears only after matching input-used confirmation", (control) => {
-		const view = renderChatView()
-		hydrate()
-		const input = view.getByTestId("chat-textarea").querySelector("input")!
-		fireEvent.change(input, { target: { value: "Continue" } })
-		dispatch({ type: "selectedImages", images: [image] })
-		fireEvent.click(
-			control === "button"
-				? view.getByRole("button", { name: "chat:resumeTask.title" })
-				: view.getByTestId("send-message"),
-		)
-		expect(input).toHaveValue("Continue")
-		dispatch({ type: "resumeSessionInputUsed", text: "root" })
-		expect(input).toHaveValue("")
-		expect(view.getByTestId("selected-images")).toHaveTextContent("[]")
-		expect(view.getByTestId("send-message")).toBeDisabled()
-		expect(view.queryByRole("button", { name: "chat:resumeTask.title" })).not.toBeInTheDocument()
-	})
-
-	it("sends an empty Resume without optional input and keeps the prompt available", () => {
-		const view = renderChatView()
-		hydrate()
-		fireEvent.click(view.getByRole("button", { name: "chat:resumeTask.title" }))
-		expect(vscode.postMessage).toHaveBeenCalledWith({ type: "resumeSession", text: "root" })
-		expect(view.getByRole("button", { name: "chat:resumeTask.title" })).toBeEnabled()
-	})
-
-	it.each(["button", "send"])("keeps image-only %s input until confirmed", (control) => {
-		const view = renderChatView()
-		hydrate()
-		dispatch({ type: "selectedImages", images: [image] })
-		fireEvent.click(
-			control === "button"
-				? view.getByRole("button", { name: "chat:resumeTask.title" })
-				: view.getByTestId("send-message"),
-		)
-		expect(vscode.postMessage).toHaveBeenCalledWith({ type: "resumeSession", text: "root", images: [image] })
-		expect(view.getByTestId("selected-images")).toHaveTextContent(JSON.stringify([image]))
-		expect(view.getByTestId("send-message")).toBeEnabled()
-		dispatch({ type: "resumeSessionInputUsed", text: "root" })
-		expect(view.getByTestId("selected-images")).toHaveTextContent("[]")
-	})
-
-	it("preserves text and images when navigating to the continuation target or fallback root", () => {
-		const view = renderChatView()
-		hydrate("inspected-parent")
-		const input = view.getByTestId("chat-textarea").querySelector("input")!
-		fireEvent.change(input, { target: { value: "Unsent draft" } })
-		dispatch({ type: "selectedImages", images: [image] })
-		fireEvent.click(view.getByTestId("send-message"))
-		hydrate("continuation-child", { parentTaskId: "inspected-parent" })
-		dispatch({ type: "resumeSessionInputUsed", text: "inspected-parent" })
-		expect(input).toHaveValue("Unsent draft")
-		expect(view.getByTestId("selected-images")).toHaveTextContent(JSON.stringify([image]))
-		fireEvent.click(view.getByRole("button", { name: "chat:resumeTask.title" }))
-		expect(vscode.postMessage).toHaveBeenLastCalledWith({
-			type: "resumeSession",
-			text: "continuation-child",
-			input: "Unsent draft",
-			images: [image],
-		})
-		hydrate("fallback-root")
-		expect(input).toHaveValue("Unsent draft")
-		expect(view.getByTestId("selected-images")).toHaveTextContent(JSON.stringify([image]))
-	})
-
-	it("retains the draft when the same target receives another ask without confirmation", () => {
-		const view = renderChatView()
-		hydrate()
-		const input = view.getByTestId("chat-textarea").querySelector("input")!
-		fireEvent.change(input, { target: { value: "Unsent draft" } })
-		dispatch({ type: "selectedImages", images: [image] })
-		fireEvent.click(view.getByTestId("send-message"))
-		hydrate("root", {}, "tool")
-		expect(input).toHaveValue("Unsent draft")
-		expect(view.getByTestId("selected-images")).toHaveTextContent(JSON.stringify([image]))
-	})
-
-	it("does not consume an unsolicited confirmation", () => {
-		const view = renderChatView()
-		hydrate()
-		const input = view.getByTestId("chat-textarea").querySelector("input")!
-		fireEvent.change(input, { target: { value: "Unsent draft" } })
-		dispatch({ type: "resumeSessionInputUsed", text: "root" })
-		expect(input).toHaveValue("Unsent draft")
-	})
 
 	it("keeps completed-subtask Start New Task unchanged", () => {
 		const view = renderChatView()
@@ -500,9 +440,7 @@ describe("ChatView - session Resume", () => {
 		])
 		fireEvent.click(view.getByRole("button", { name: "chat:startNewTask.title" }))
 		expect(vscode.postMessage).toHaveBeenCalledWith({ type: "clearTask" })
-		expect(vi.mocked(vscode.postMessage).mock.calls.some(([message]) => message.type === "resumeSession")).toBe(
-			false,
-		)
+		expectNoResumeSession()
 	})
 
 	it("keeps sends at resume_completed_task on the existing askResponse path", () => {

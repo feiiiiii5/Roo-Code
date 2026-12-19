@@ -153,6 +153,27 @@ describe("session history backend", () => {
 		)
 	})
 
+	it("SH-14: replying to A on screen and saving A leaves session Resume targeting C", async () => {
+		setCurrent("C")
+		await provider.showTaskWithId("A")
+		const parent = provider.getCurrentTask()!
+		expect(parent.taskId).toBe("A")
+		await webviewMessageHandler(provider, {
+			type: "askResponse",
+			askResponse: "messageResponse",
+			text: "reply to A",
+			images: [],
+		})
+		expect(parent.handleWebviewAskResponse).toHaveBeenCalledWith("messageResponse", "reply to A", [])
+		expect(opened.map((entry) => entry.id)).toEqual(["A"])
+		parent.clineMessages.push({ ts: 2, type: "say", say: "user_feedback", text: "reply to A" })
+		expect(await (parent as any).saveClineMessages()).toBe(true)
+		expect(store.get("A")).toMatchObject({ status: "delegated", awaitingChildId: "B" })
+		expect(store.get("B")).toMatchObject({ status: "delegated", awaitingChildId: "C" })
+		await provider.resumeSession("A")
+		expect(opened.at(-1)?.id).toBe("C")
+	})
+
 	it("SH-06: creating a new top-level task preserves the saved nested continuation", async () => {
 		const previous = setCurrent("C")!
 		const created = makeTask(item("new-task", { status: "active" }))
