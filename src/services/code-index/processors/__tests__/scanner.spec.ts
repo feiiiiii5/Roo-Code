@@ -244,6 +244,22 @@ describe("DirectoryScanner", () => {
 			expect(mockCacheManager.completeRemoval).toHaveBeenCalledWith("old/file.js")
 		})
 
+		it("keeps unlisted indexed files when the listing reached its limit", async () => {
+			const { listFiles } = await import("../../../glob/list-files")
+			vi.mocked(listFiles).mockResolvedValue([["test/file1.js", "test/gone.js"], true])
+			;(mockCacheManager.getAllHashes as any).mockReturnValue({ "old/file.js": "a", "test/gone.js": "b" })
+			vi.mocked(stat).mockImplementation(async (filePath) => {
+				if (filePath === "test/gone.js") throw Object.assign(new Error("missing"), { code: "ENOENT" })
+				return mockStats
+			})
+
+			const result = await scanner.scanDirectory("/test")
+			expect(mockVectorStore.deletePointsByFilePath).not.toHaveBeenCalledWith("old/file.js", expect.any(Number))
+			expect(mockVectorStore.deletePointsByFilePath).toHaveBeenCalledWith("test/gone.js", expect.any(Number))
+			expect(mockCacheManager.invalidateFile).not.toHaveBeenCalledWith("old/file.js")
+			expect(result.incompleteFiles).not.toContain("old/file.js")
+		})
+
 		it("should filter out files in hidden directories", async () => {
 			const { listFiles } = await import("../../../glob/list-files")
 			// Mock listFiles to return files including some in hidden directories
