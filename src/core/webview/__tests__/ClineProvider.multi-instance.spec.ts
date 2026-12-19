@@ -470,6 +470,34 @@ describe("ClineProvider - multiple Roo views", () => {
 			expect(post).toHaveBeenCalledWith(expect.objectContaining({ type: "taskHistoryItemUpdated" }))
 			expect(viewB.taskHistoryStore.get("t1")).toBeDefined()
 		})
+
+		it("disposing the last provider awaits the shared taskHistoryStore dispose", async () => {
+			const viewA = createProvider()
+			const viewB = createProvider()
+			const sharedStore = viewA.taskHistoryStore
+			let resolveStoreDispose!: () => void
+			const storeDisposeSpy = vi.spyOn(sharedStore, "dispose").mockImplementation(
+				() =>
+					new Promise<void>((resolve) => {
+						resolveStoreDispose = resolve
+					}),
+			)
+
+			await viewA.dispose()
+			expect(storeDisposeSpy).not.toHaveBeenCalled()
+
+			let lastDisposeSettled = false
+			const lastDispose = viewB.dispose().then(() => {
+				lastDisposeSettled = true
+			})
+			await flushTimers()
+			expect(storeDisposeSpy).toHaveBeenCalledTimes(1)
+			expect(lastDisposeSettled).toBe(false)
+
+			resolveStoreDispose()
+			await lastDispose
+			expect(lastDisposeSettled).toBe(true)
+		})
 	})
 
 	describe("todo review (D7)", () => {

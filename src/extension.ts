@@ -31,6 +31,7 @@ import { DIFF_VIEW_URI_SCHEME } from "./integrations/editor/DiffViewProvider"
 import { TerminalRegistry } from "./integrations/terminal/TerminalRegistry"
 import { openAiCodexOAuthManager } from "./integrations/openai-codex/oauth"
 import { McpServerManager } from "./services/mcp/McpServerManager"
+import { TaskHistoryStore } from "./core/task-persistence/TaskHistoryStore"
 import { CodeIndexManager } from "./services/code-index/manager"
 import { setDiscoveryOutputChannel } from "./services/glob/discovery-options"
 import { migrateSettings } from "./utils/migrateSettings"
@@ -307,6 +308,9 @@ export async function activate(context: vscode.ExtensionContext) {
 export async function deactivate() {
 	outputChannel.appendLine(`${Package.name} extension deactivated`)
 
+	// Started first so the final index flush overlaps the rest of teardown.
+	const historyStoresDisposed = TaskHistoryStore.disposeAll()
 	await McpServerManager.cleanup(extensionContext)
 	TerminalRegistry.cleanup()
+	await historyStoresDisposed
 }
