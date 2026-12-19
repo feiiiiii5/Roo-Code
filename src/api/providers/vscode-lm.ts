@@ -51,7 +51,7 @@ const LEAKED_TOOL_CALL_START = /<\/?(?:antml:)?function_calls(?:\s|>)|<(?:antml:
 let salvageRequestIndex = 0
 
 const MAX_PARTIAL_INVOKE_CARRY = 64
-const FINAL_OUTPUT_TOKEN_COUNT_TIMEOUT_MS = 5_000
+const TOKEN_COUNT_TIMEOUT_MS = 5_000
 
 export function trailingPartialToolMarkerLength(text: string): number {
 	const tailStart = text.lastIndexOf("<")
@@ -646,69 +646,114 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 				textContent += block.text || ""
 			} else if (block.type === "image") {
 				textContent += "[IMAGE]"
+			} else if (block.type === "tool_result") {
+				textContent += readToolResultText(block) ?? ""
 			}
 		}
 
-		return Math.max(await this.internalCountTokens(textContent), lengthEstimate)
+		const textLengthEstimate = Math.ceil(textContent.length / VSCODE_LM_BUDGET_CHARS_PER_TOKEN)
+		const fallback = Math.max(lengthEstimate, textLengthEstimate)
+		return this.client ? Math.max(await this.internalCountTokens(textContent, fallback), fallback) : 0
+	}
+
+	/**
+	 * Runs one token-count call with a deadline. Only the per-call source is cancelled on timeout;
+	 * the request's shared source is left alone so later counts can still use it.
+	 */
+	private async withTokenCountTimeout<T>(
+		count: (signal: vscode.CancellationToken) => Promise<T> | Thenable<T>,
+		fallback: T,
+		description: string,
+	): Promise<T> {
+		const timeoutCancellation = new vscode.CancellationTokenSource()
+		let timer: ReturnType<typeof setTimeout> | undefined
+		try {
+			const counted = Promise.resolve(count(timeoutCancellation.token)).then((value) =>
+				timeoutCancellation.token.isCancellationRequested ? fallback : value,
+			)
+			return await Promise.race([
+				counted,
+				new Promise<T>((resolve) => {
+					timer = setTimeout(() => {
+						console.warn(`Roo Code <Language Model API>: ${description} timed out`)
+						timeoutCancellation.cancel()
+						resolve(fallback)
+					}, TOKEN_COUNT_TIMEOUT_MS)
+				}),
+			])
+		} finally {
+			clearTimeout(timer)
+			timeoutCancellation.dispose()
+		}
+	}
+
+	private lengthEstimateForCountInput(text: string | vscode.LanguageModelChatMessage): number {
+		const chars = typeof text === "string" ? text.length : extractTextCountFromMessage(text).length
+		return Math.ceil(chars / VSCODE_LM_BUDGET_CHARS_PER_TOKEN)
 	}
 
 	/**
 	 * Private implementation of token counting used internally by VsCodeLmHandler
 	 */
-	private async internalCountTokens(text: string | vscode.LanguageModelChatMessage): Promise<number> {
+	private async internalCountTokens(
+		text: string | vscode.LanguageModelChatMessage,
+		fallback?: number,
+	): Promise<number> {
 		// Check for required dependencies
 		if (!this.client) {
 			console.warn("Roo Code <Language Model API>: No client available for token counting")
-			return 0
+			return fallback ?? 0
 		}
 
 		// Validate input
 		if (!text) {
 			console.debug("Roo Code <Language Model API>: Empty text provided for token counting")
-			return 0
+			return fallback ?? 0
 		}
 
-		// Create a temporary cancellation token if we don't have one (e.g., when called outside a request)
-		let cancellationToken: vscode.CancellationToken
-		let tempCancellation: vscode.CancellationTokenSource | null = null
-
-		if (this.currentRequestCancellation) {
-			cancellationToken = this.currentRequestCancellation.token
-		} else {
-			tempCancellation = new vscode.CancellationTokenSource()
-			cancellationToken = tempCancellation.token
-		}
-
+		const timeoutFallback = fallback ?? this.lengthEstimateForCountInput(text)
 		try {
 			// Handle different input types
-			let tokenCount: number
+			let tokenCount: number | undefined
 
 			if (typeof text === "string") {
-				tokenCount = await this.client.countTokens(text, cancellationToken)
+				tokenCount = await this.withTokenCountTimeout(
+					(token) => this.client!.countTokens(text, token),
+					timeoutFallback,
+					"Token count",
+				)
 			} else if (this.getModel().info.supportsImages === true) {
-				tokenCount = await this.client.countTokens(text, cancellationToken)
+				tokenCount = await this.withTokenCountTimeout(
+					(token) => this.client!.countTokens(text, token),
+					timeoutFallback,
+					"Token count",
+				)
 			} else if (text instanceof vscode.LanguageModelChatMessage) {
 				// For chat messages, ensure we have content
 				if (!text.content || (Array.isArray(text.content) && text.content.length === 0)) {
 					console.debug("Roo Code <Language Model API>: Empty chat message content")
-					return 0
+					return timeoutFallback
 				}
 				const countMessage = extractTextCountFromMessage(text)
-				tokenCount = await this.client.countTokens(countMessage, cancellationToken)
+				tokenCount = await this.withTokenCountTimeout(
+					(token) => this.client!.countTokens(countMessage, token),
+					timeoutFallback,
+					"Token count",
+				)
 			} else {
 				console.warn("Roo Code <Language Model API>: Invalid input type for token counting")
-				return 0
+				return timeoutFallback
 			}
 
 			// Validate the result
 			if (typeof tokenCount !== "number") {
 				console.warn("Roo Code <Language Model API>: Non-numeric token count received:", tokenCount)
-				return 0
+				return timeoutFallback
 			}
 
 			if (tokenCount < 0) {
 				console.warn("Roo Code <Language Model API>: Negative token count received:", tokenCount)
-				return 0
+				return timeoutFallback
 			}
 
 			return tokenCount
@@ -716,7 +761,7 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 			// Handle specific error types
 			if (error instanceof vscode.CancellationError) {
 				console.debug("Roo Code <Language Model API>: Token counting cancelled by user")
-				return 0
+				return timeoutFallback
 			}
 
 			const errorMessage = error instanceof Error ? error.message : "Unknown error"
@@ -727,35 +772,25 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 				console.debug("Token counting error stack:", error.stack)
 			}
 
-			return 0 // Fallback to prevent stream interruption
-		} finally {
-			// Clean up temporary cancellation token
-			if (tempCancellation) {
-				tempCancellation.dispose()
-			}
+			return timeoutFallback // Fallback to prevent stream interruption
 		}
 	}
 
 	private async countTokensStrict(message: vscode.LanguageModelChatMessage): Promise<number> {
-		const temporaryCancellation = this.currentRequestCancellation ? null : new vscode.CancellationTokenSource()
-		const cancellationToken = (this.currentRequestCancellation ?? temporaryCancellation!).token
 		try {
-			if (!this.client || cancellationToken.isCancellationRequested) throw new Error("Measurement unavailable")
-			const tokenCount = await this.client.countTokens(message, cancellationToken)
-			if (
-				cancellationToken.isCancellationRequested ||
-				typeof tokenCount !== "number" ||
-				!Number.isFinite(tokenCount) ||
-				tokenCount < 0
-			) {
+			if (!this.client) throw new Error("Measurement unavailable")
+			const tokenCount = await this.withTokenCountTimeout(
+				(token) => this.client!.countTokens(message, token),
+				Number.NaN,
+				"Request size measurement",
+			)
+			if (!Number.isFinite(tokenCount) || tokenCount < 0) {
 				throw new Error("Invalid measurement")
 			}
 			return tokenCount
 		} catch (error) {
 			console.warn("Roo Code <Language Model API>: Request size measurement failed:", error)
 			throw new Error("Roo Code <Language Model API>: Could not measure request size. The request was not sent.")
-		} finally {
-			temporaryCancellation?.dispose()
 		}
 	}
 
@@ -1104,20 +1139,10 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 
 			yield* flushSalvage()
 
-			// The response is already complete. A stalled tokenizer must not hold the stream open.
-			const requestCancellation = this.currentRequestCancellation
-			let timer: ReturnType<typeof setTimeout> | undefined
-			const totalOutputTokens = await Promise.race([
-				this.internalCountTokens(accumulatedText),
-				new Promise<number>((resolve) => {
-					timer = setTimeout(() => {
-						console.warn("Roo Code <Language Model API>: Final output token count timed out")
-						// Remove the expired source without disturbing a newer request.
-						if (this.currentRequestCancellation === requestCancellation) this.ensureCleanState()
-						resolve(0)
-					}, FINAL_OUTPUT_TOKEN_COUNT_TIMEOUT_MS)
-				}),
-			]).finally(() => clearTimeout(timer))
+			// The response is already complete. A stalled tokenizer must not hold the stream open;
+			// a length estimate keeps usage accounting from collapsing to a fabricated zero.
+			const lengthEstimate = Math.ceil(accumulatedText.length / VSCODE_LM_BUDGET_CHARS_PER_TOKEN)
+			const totalOutputTokens = await this.internalCountTokens(accumulatedText, lengthEstimate)
 
 			// Report final usage after stream completion
 			yield {

@@ -316,8 +316,8 @@ describe("VS Code LM provider image-input contract", () => {
 	it("II-09 rejects cancellation even when the counter resolves a valid number", async () => {
 		const client = makeClient()
 		const handler = await makeHandler(client)
-		client.countTokens.mockImplementation(async () => {
-			handler["currentRequestCancellation"]?.cancel()
+		client.countTokens.mockImplementation(async (_input: unknown, token?: { isCancellationRequested: boolean }) => {
+			if (token) token.isCancellationRequested = true
 			return 0
 		})
 		await expectMeasurementFailure(handler, client)
