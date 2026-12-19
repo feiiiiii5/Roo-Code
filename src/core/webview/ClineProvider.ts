@@ -815,8 +815,8 @@ export class ClineProvider
 		if (sharedHistory?.store === this.taskHistoryStore) {
 			sharedHistory.references--
 			if (sharedHistory.references <= 0) {
-				this.taskHistoryStore.dispose()
 				ClineProvider.sharedHistoryStores.delete(this.contextProxy)
+				await this.taskHistoryStore.dispose()
 			}
 		}
 		this.log("Disposed all disposables")

@@ -50,7 +50,12 @@ export class TaskHistoryStore {
 	private writeLock: Promise<void> = Promise.resolve()
 	// Separate from writeLock so task saves never wait on a slow index write.
 	private indexWriteChain: Promise<void> = Promise.resolve()
+	// The single debounce or retry timer; at most one exists at a time.
 	private indexWriteTimer: ReturnType<typeof setTimeout> | null = null
+	// A debounce or retry attempt is queued but not started; it captures every later mark when it starts.
+	private scheduledWriteQueued = false
+	private consecutiveWriteFailures = 0
+	private disposePromise: Promise<void> | null = null
 	private fsWatcher: fsSync.FSWatcher | null = null
 	private reconcileTimer: ReturnType<typeof setTimeout> | null = null
 	private disposed = false
@@ -77,12 +82,26 @@ export class TaskHistoryStore {
 
 	private static readonly INDEX_MERGE_LOCK_NAME = "_index.merge"
 
+	// Delays 0.1+0.2+0.4+0.8 s then 16 x 1 s: about 17.5 s, so the last attempt falls after a 15 s hold.
+	private static readonly INDEX_MERGE_LOCK_RETRIES = { retries: 20, factor: 2, minTimeout: 100, maxTimeout: 1000 }
+
+	private static readonly INDEX_RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 15000]
+
+	// Stores not yet fully disposed, so deactivation reaches one whose final flush is still running.
+	private static readonly liveStores = new Set<TaskHistoryStore>()
+
+	/** Dispose every store, including ones whose final flush is already in flight. */
+	static disposeAll(): Promise<void> {
+		return Promise.all(Array.from(TaskHistoryStore.liveStores, (store) => store.dispose())).then(() => {})
+	}
+
 	constructor(globalStoragePath: string, options?: TaskHistoryStoreOptions) {
 		this.globalStoragePath = globalStoragePath
 		this.onWrite = options?.onWrite
 		this.initialized = new Promise<void>((resolve) => {
 			this.resolveInitialized = resolve
 		})
+		TaskHistoryStore.liveStores.add(this)
 	}
 
 	// ────────────────────────────── Lifecycle ──────────────────────────────
@@ -113,9 +132,17 @@ export class TaskHistoryStore {
 	}
 
 	/**
-	 * Flush pending writes, clear watchers, release resources.
+	 * Cancel timers and watchers, then await a final index flush. Never rejects; later calls return
+	 * the first call's promise.
 	 */
-	dispose(): void {
+	dispose(): Promise<void> {
+		if (!this.disposePromise) {
+			this.disposePromise = this.disposeOnce().finally(() => TaskHistoryStore.liveStores.delete(this))
+		}
+		return this.disposePromise
+	}
+
+	private async disposeOnce(): Promise<void> {
 		this.disposed = true
 
 		if (this.indexWriteTimer) {
@@ -133,10 +160,11 @@ export class TaskHistoryStore {
 			this.fsWatcher = null
 		}
 
-		// Synchronously flush the index (best-effort)
-		this.flushIndex().catch((err) => {
+		try {
+			await this.flushIndex()
+		} catch (err) {
 			console.error("[TaskHistoryStore] Error flushing index on dispose:", err)
-		})
+		}
 	}
 
 	// ────────────────────────────── Reads ──────────────────────────────
@@ -458,10 +486,13 @@ export class TaskHistoryStore {
 	 *
 	 * Runs on its own queue, not `withLock()`, so saves do not wait for it. The sets and cached items
 	 * are captured synchronously, so IDs marked while the write is in flight stay marked for the next
-	 * write. On failure the captured IDs are restored; the next mutation or flush retries.
+	 * write. On failure the captured IDs are restored and the error is rethrown; scheduled writes retry.
 	 */
-	private writeIndex(): Promise<void> {
-		const result = this.indexWriteChain.then(() => this.mergeIndexOnce())
+	private writeIndex(onStart?: () => void): Promise<void> {
+		const result = this.indexWriteChain.then(() => {
+			onStart?.()
+			return this.mergeIndexOnce()
+		})
 		this.indexWriteChain = result.catch(() => {})
 		return result
 	}
@@ -511,6 +542,7 @@ export class TaskHistoryStore {
 				const written = await fs.stat(indexPath)
 				this.lastWrittenIndex = { mtimeMs: written.mtimeMs, size: written.size, entries }
 			})
+			this.consecutiveWriteFailures = 0
 		} catch (err) {
 			for (const taskId of capturedDirtyIds) {
 				if (!this.deletedIds.has(taskId) && !this.reconciledIds.has(taskId)) {
@@ -587,7 +619,7 @@ export class TaskHistoryStore {
 			stale: 31000,
 			update: 10000,
 			realpath: false,
-			retries: { retries: 5, factor: 2, minTimeout: 100, maxTimeout: 1000 },
+			retries: TaskHistoryStore.INDEX_MERGE_LOCK_RETRIES,
 			onCompromised: (err) => {
 				console.error(`[TaskHistoryStore] Index merge lock was compromised:`, err)
 				throw err
@@ -603,36 +635,55 @@ export class TaskHistoryStore {
 	}
 
 	/**
-	 * Schedule a debounced index write.
+	 * Schedule a debounced index write; replaces any pending retry timer.
 	 */
 	private scheduleIndexWrite(): void {
+		this.armIndexWriteTimer(TaskHistoryStore.INDEX_WRITE_DEBOUNCE_MS)
+	}
+
+	private armIndexWriteTimer(delayMs: number): void {
 		if (this.disposed) {
 			return
 		}
-
 		if (this.indexWriteTimer) {
 			clearTimeout(this.indexWriteTimer)
 		}
-
-		this.indexWriteTimer = setTimeout(async () => {
+		this.indexWriteTimer = setTimeout(() => {
 			this.indexWriteTimer = null
-			try {
-				await this.writeIndex()
-			} catch (err) {
-				console.error("[TaskHistoryStore] Failed to write index:", err)
-			}
-		}, TaskHistoryStore.INDEX_WRITE_DEBOUNCE_MS)
+			this.runScheduledIndexWrite()
+		}, delayMs)
 	}
 
 	/**
-	 * Force an immediate index write (called on dispose/shutdown).
+	 * Runs a debounce or retry attempt.
+	 *
+	 * 1. Already queued: an attempt waiting to start will include this change, so queue nothing.
+	 * 2. Fails: retry after 1, 2, 4, 8, then 15 s, unless disposed, a timer is pending, or a later
+	 *    scheduled attempt is queued (that attempt or timer owns the retry).
+	 */
+	private runScheduledIndexWrite(): void {
+		if (this.scheduledWriteQueued) {
+			return
+		}
+		this.scheduledWriteQueued = true
+		this.writeIndex(() => {
+			this.scheduledWriteQueued = false
+		}).catch((err) => {
+			console.error("[TaskHistoryStore] Failed to write index:", err)
+			this.consecutiveWriteFailures++
+			if (this.indexWriteTimer || this.scheduledWriteQueued) {
+				return
+			}
+			const delays = TaskHistoryStore.INDEX_RETRY_DELAYS_MS
+			this.armIndexWriteTimer(delays[Math.min(this.consecutiveWriteFailures, delays.length) - 1])
+		})
+	}
+
+	/**
+	 * Write the index now and propagate errors. Leaves any pending debounce or retry timer in place,
+	 * so a failed flush still gets retried; only dispose() cancels timers.
 	 */
 	async flushIndex(): Promise<void> {
-		if (this.indexWriteTimer) {
-			clearTimeout(this.indexWriteTimer)
-			this.indexWriteTimer = null
-		}
-
 		await this.writeIndex()
 	}
 

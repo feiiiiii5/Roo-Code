@@ -65,7 +65,7 @@ describe("TaskHistoryStore cross-window index integrity", () => {
 			await seeder.upsert(item)
 		}
 		await seeder.flushIndex()
-		seeder.dispose()
+		await seeder.dispose()
 	}
 
 	beforeEach(async () => {
@@ -75,11 +75,11 @@ describe("TaskHistoryStore cross-window index integrity", () => {
 	})
 
 	afterEach(async () => {
+		vi.useRealTimers()
 		indexReadHook.error = null
 		indexReadHook.count = 0
-		storeA.dispose()
-		storeB.dispose()
-		await new Promise((resolve) => setTimeout(resolve, 50))
+		await storeA.dispose()
+		await storeB.dispose()
 		await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {})
 	})
 
@@ -136,7 +136,7 @@ describe("TaskHistoryStore cross-window index integrity", () => {
 		await storeA.updateIfPresent("task-2", () => ({ status: "completed" }))
 		await storeA.flushIndex()
 		await storeB.flushIndex()
-		storeB.dispose()
+		await storeB.dispose()
 
 		const entries = await readIndexEntries()
 		expect(entries.has("task-1")).toBe(true)
@@ -172,25 +172,28 @@ describe("TaskHistoryStore cross-window index integrity", () => {
 		// Hold the merge lock so firstFlush swaps dirtyIds and then suspends before writing.
 		const mergeLockTarget = path.join(tmpDir, "tasks", "_index.merge")
 		const releaseExternalLock = await lockfile.lock(mergeLockTarget, { realpath: false })
+		try {
+			const firstFlush = storeA.flushIndex()
+			await new Promise((resolve) => setTimeout(resolve, 25))
 
-		const firstFlush = storeA.flushIndex()
-		await new Promise((resolve) => setTimeout(resolve, 25))
+			const migration = storeA.migrateFromGlobalState([makeHistoryItem({ id: "task-2" })])
 
-		const migration = storeA.migrateFromGlobalState([makeHistoryItem({ id: "task-2" })])
-
-		// Wait until migration has written history_item.json and marked task-2 dirty mid-flush.
-		const deadline = Date.now() + 2000
-		while (Date.now() < deadline) {
-			try {
-				await fs.access(task2File)
-				break
-			} catch {
-				await new Promise((resolve) => setTimeout(resolve, 10))
+			// Wait until migration has written history_item.json and marked task-2 dirty mid-flush.
+			const deadline = Date.now() + 2000
+			while (Date.now() < deadline) {
+				try {
+					await fs.access(task2File)
+					break
+				} catch {
+					await new Promise((resolve) => setTimeout(resolve, 10))
+				}
 			}
-		}
 
-		await releaseExternalLock()
-		await Promise.all([firstFlush, migration])
+			await releaseExternalLock()
+			await Promise.all([firstFlush, migration])
+		} finally {
+			await releaseExternalLock().catch(() => {})
+		}
 
 		const entries = await readIndexEntries()
 		expect([...entries.keys()].sort()).toEqual(["task-1", "task-2"])
@@ -229,8 +232,7 @@ describe("TaskHistoryStore cross-window index integrity", () => {
 
 		await storeA.updateIfPresent("task-1", () => ({ status: "completed" }))
 		await storeA.flushIndex()
-		storeB.dispose()
-		await (storeB as unknown as { indexWriteChain: Promise<void> }).indexWriteChain
+		await storeB.dispose()
 
 		const entries = await readIndexEntries()
 		expect(entries.get("task-1")).toMatchObject({ status: "completed" })
@@ -351,5 +353,457 @@ describe("TaskHistoryStore cross-window index integrity", () => {
 		expect(entries.has("task-keep")).toBe(true)
 		expect(entries.has("task-dirty")).toBe(true)
 		expect(entries.has("task-delete")).toBe(false)
+	})
+
+	describe("contention tolerance, retry and dispose", () => {
+		type StoreInternals = {
+			indexWriteChain: Promise<void>
+			indexWriteTimer: unknown
+			scheduledWriteQueued: boolean
+		}
+		const internals = (store: TaskHistoryStore) => store as unknown as StoreInternals
+
+		// proper-lockfile alternates real libuv fs callbacks with retry setTimeout calls;
+		// wait for each fs callback to arm its fake timer before advancing simulated time.
+		async function driveFakeTimersWithRealIo(targetMs: number, isDone: () => boolean): Promise<number> {
+			let advancedMs = 0
+			while (advancedMs < targetMs && !isDone()) {
+				const waitDeadline = Date.now() + 5000
+				while (!isDone() && vi.getTimerCount() === 0 && Date.now() < waitDeadline) {
+					await new Promise<void>((resolve) => setImmediate(resolve))
+				}
+				if (isDone() || vi.getTimerCount() === 0) {
+					break
+				}
+				const step = Math.min(100, targetMs - advancedMs)
+				await vi.advanceTimersByTimeAsync(step)
+				advancedMs += step
+			}
+			return advancedMs
+		}
+
+		afterEach(() => {
+			vi.useRealTimers()
+		})
+
+		it("D4: the merge-lock retry budget waits 16-20 s with per-attempt delays capped at 1 s", () => {
+			const options = (
+				TaskHistoryStore as unknown as {
+					INDEX_MERGE_LOCK_RETRIES: {
+						retries: number
+						factor: number
+						minTimeout: number
+						maxTimeout: number
+					}
+				}
+			).INDEX_MERGE_LOCK_RETRIES
+			let totalWaitMs = 0
+			for (let attempt = 0; attempt < options.retries; attempt++) {
+				totalWaitMs += Math.min(options.minTimeout * options.factor ** attempt, options.maxTimeout)
+			}
+			expect(options.maxTimeout).toBeLessThanOrEqual(1000)
+			expect(totalWaitMs).toBeGreaterThanOrEqual(16000)
+			expect(totalWaitMs).toBeLessThanOrEqual(20000)
+		})
+
+		it("R10(a): waits through 15 s of merge-lock contention and persists once released", async () => {
+			await storeA.initialize()
+			await storeA.upsert(makeHistoryItem({ id: "task-1" }))
+
+			const mergeLockTarget = path.join(tmpDir, "tasks", "_index.merge")
+			const releaseExternalLock = await lockfile.lock(mergeLockTarget, {
+				stale: 31000,
+				update: 10000,
+				realpath: false,
+			})
+			try {
+				vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+				let settled = false
+				const flushPromise = storeA.flushIndex().finally(() => {
+					settled = true
+				})
+
+				const waitedMs = await driveFakeTimersWithRealIo(15000, () => settled)
+				expect(waitedMs).toBe(15000)
+				expect(settled).toBe(false)
+
+				await releaseExternalLock()
+				await driveFakeTimersWithRealIo(1000, () => settled)
+				await flushPromise
+				expect(settled).toBe(true)
+			} finally {
+				vi.useRealTimers()
+				await releaseExternalLock().catch(() => {})
+			}
+
+			expect((await readIndexEntries()).has("task-1")).toBe(true)
+		})
+
+		it("D4: rejects with ELOCKED when merge-lock contention exceeds the 16-20 s wait budget", async () => {
+			await storeA.initialize()
+			await storeA.upsert(makeHistoryItem({ id: "task-1" }))
+
+			const mergeLockTarget = path.join(tmpDir, "tasks", "_index.merge")
+			const releaseExternalLock = await lockfile.lock(mergeLockTarget, {
+				stale: 31000,
+				update: 10000,
+				realpath: false,
+			})
+			try {
+				vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+				let settled = false
+				let caughtError: NodeJS.ErrnoException | undefined
+				const flushPromise = storeA
+					.flushIndex()
+					.catch((err) => {
+						caughtError = err as NodeJS.ErrnoException
+					})
+					.finally(() => {
+						settled = true
+					})
+
+				const waitedMs = await driveFakeTimersWithRealIo(21000, () => settled)
+				await flushPromise
+				expect(caughtError?.code).toBe("ELOCKED")
+				expect(waitedMs).toBeGreaterThanOrEqual(16000)
+				expect(waitedMs).toBeLessThanOrEqual(20000)
+			} finally {
+				vi.useRealTimers()
+				await releaseExternalLock().catch(() => {})
+			}
+		})
+
+		it("R10(b): a failed scheduled write retries by itself after 1 s", async () => {
+			await storeA.initialize()
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+			const consoleError = vi.spyOn(console, "error").mockImplementation(() => {})
+			try {
+				await storeA.upsert(makeHistoryItem({ id: "task-1" }))
+
+				indexReadHook.error = Object.assign(new Error("simulated contention"), { code: "EBUSY" })
+				await vi.advanceTimersByTimeAsync(2000)
+				await internals(storeA).indexWriteChain
+				expect(internals(storeA).indexWriteTimer).not.toBeNull()
+
+				await vi.advanceTimersByTimeAsync(999)
+				await expect(fs.access(path.join(tmpDir, "tasks", "_index.json"))).rejects.toThrow()
+				indexReadHook.error = null
+				await vi.advanceTimersByTimeAsync(1)
+				vi.useRealTimers()
+				await internals(storeA).indexWriteChain
+			} finally {
+				consoleError.mockRestore()
+			}
+
+			expect((await readIndexEntries()).has("task-1")).toBe(true)
+		})
+
+		it("R10(c): backs off 1, 2, 4, 8, 15 s, caps at 15 s, and resets after success", async () => {
+			await storeA.initialize()
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+			const consoleError = vi.spyOn(console, "error").mockImplementation(() => {})
+			try {
+				await storeA.upsert(makeHistoryItem({ id: "task-1" }))
+				indexReadHook.error = Object.assign(new Error("persistent read error"), { code: "EBUSY" })
+
+				await vi.advanceTimersByTimeAsync(2000)
+				await internals(storeA).indexWriteChain
+				expect(indexReadHook.count).toBe(1)
+
+				for (const expectedDelayMs of [1000, 2000, 4000, 8000, 15000, 15000]) {
+					const countBefore = indexReadHook.count
+					await vi.advanceTimersByTimeAsync(expectedDelayMs - 1)
+					await internals(storeA).indexWriteChain
+					expect(indexReadHook.count).toBe(countBefore)
+
+					await vi.advanceTimersByTimeAsync(1)
+					await internals(storeA).indexWriteChain
+					expect(indexReadHook.count).toBe(countBefore + 1)
+				}
+
+				indexReadHook.error = null
+				await vi.advanceTimersByTimeAsync(15000)
+				await internals(storeA).indexWriteChain
+				expect((await readIndexEntries()).has("task-1")).toBe(true)
+
+				await storeA.upsert(makeHistoryItem({ id: "task-2" }))
+				// Force a disk read on the next write without triggering storeA's fs.watch reconcile.
+				;(storeA as unknown as { lastWrittenIndex: unknown }).lastWrittenIndex = null
+
+				indexReadHook.count = 0
+				indexReadHook.error = Object.assign(new Error("second failure"), { code: "EBUSY" })
+				await vi.advanceTimersByTimeAsync(2000)
+				await internals(storeA).indexWriteChain
+				expect(indexReadHook.count).toBe(1)
+
+				await vi.advanceTimersByTimeAsync(999)
+				await internals(storeA).indexWriteChain
+				expect(indexReadHook.count).toBe(1)
+
+				await vi.advanceTimersByTimeAsync(1)
+				await internals(storeA).indexWriteChain
+				expect(indexReadHook.count).toBe(2)
+			} finally {
+				consoleError.mockRestore()
+			}
+		})
+
+		it("D5: queues at most one waiting scheduled write behind an in-flight write", async () => {
+			await storeA.initialize()
+			const mergeLockTarget = path.join(tmpDir, "tasks", "_index.merge")
+			const releaseExternalLock = await lockfile.lock(mergeLockTarget, {
+				stale: 31000,
+				update: 10000,
+				realpath: false,
+			})
+			try {
+				vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+				await storeA.upsert(makeHistoryItem({ id: "task-1" }))
+				await vi.advanceTimersByTimeAsync(2000)
+				await new Promise<void>((resolve) => setImmediate(resolve))
+				expect(internals(storeA).scheduledWriteQueued).toBe(false)
+
+				await storeA.upsert(makeHistoryItem({ id: "task-2" }))
+				await vi.advanceTimersByTimeAsync(2000)
+				expect(internals(storeA).scheduledWriteQueued).toBe(true)
+
+				const chainBeforeThird = internals(storeA).indexWriteChain
+				await storeA.upsert(makeHistoryItem({ id: "task-3" }))
+				await vi.advanceTimersByTimeAsync(2000)
+				expect(internals(storeA).indexWriteChain).toBe(chainBeforeThird)
+
+				await releaseExternalLock()
+				let done = false
+				const chainDone = internals(storeA).indexWriteChain.finally(() => {
+					done = true
+				})
+				await driveFakeTimersWithRealIo(1000, () => done)
+				vi.useRealTimers()
+				await chainDone
+			} finally {
+				vi.useRealTimers()
+				await releaseExternalLock().catch(() => {})
+			}
+
+			const entries = await readIndexEntries()
+			expect([...entries.keys()].sort()).toEqual(["task-1", "task-2", "task-3"])
+		})
+
+		it("D5: suppresses retry timer when a debounce timer is pending or a later scheduled write is queued", async () => {
+			await storeA.initialize()
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+			const consoleError = vi.spyOn(console, "error").mockImplementation(() => {})
+			try {
+				// Case 1: debounce timer pending when in-flight scheduled write fails.
+				await storeA.upsert(makeHistoryItem({ id: "task-1" }))
+				let rejectFirstRead!: (err: Error) => void
+				const firstReadBlocked = new Promise<never>((_resolve, reject) => {
+					rejectFirstRead = reject
+				})
+				const readFileSpy = vi.spyOn(fs, "readFile").mockImplementationOnce(() => firstReadBlocked)
+
+				await vi.advanceTimersByTimeAsync(2000)
+				await new Promise<void>((resolve) => setImmediate(resolve))
+
+				await storeA.upsert(makeHistoryItem({ id: "task-2" }))
+				const debounceTimer = internals(storeA).indexWriteTimer
+				expect(debounceTimer).not.toBeNull()
+
+				rejectFirstRead(Object.assign(new Error("in-flight failure"), { code: "EBUSY" }))
+				await internals(storeA).indexWriteChain
+				expect(internals(storeA).indexWriteTimer).toBe(debounceTimer)
+				readFileSpy.mockRestore()
+
+				// Case 2: a later scheduled write is already queued when the in-flight write fails.
+				let rejectSecondRead!: (err: Error) => void
+				const secondReadBlocked = new Promise<never>((_resolve, reject) => {
+					rejectSecondRead = reject
+				})
+				const secondReadSpy = vi.spyOn(fs, "readFile").mockImplementationOnce(() => secondReadBlocked)
+
+				await vi.advanceTimersByTimeAsync(2000)
+				await new Promise<void>((resolve) => setImmediate(resolve))
+
+				await storeA.upsert(makeHistoryItem({ id: "task-3" }))
+				await vi.advanceTimersByTimeAsync(2000)
+				expect(internals(storeA).scheduledWriteQueued).toBe(true)
+				expect(internals(storeA).indexWriteTimer).toBeNull()
+
+				rejectSecondRead(Object.assign(new Error("in-flight failure 2"), { code: "EBUSY" }))
+				vi.useRealTimers()
+				await internals(storeA).indexWriteChain
+				expect(internals(storeA).indexWriteTimer).toBeNull()
+				secondReadSpy.mockRestore()
+			} finally {
+				consoleError.mockRestore()
+			}
+
+			const entries = await readIndexEntries()
+			expect([...entries.keys()].sort()).toEqual(["task-1", "task-2", "task-3"])
+		})
+
+		it("D5: a new mutation replaces a pending retry timer with the 2 s debounce", async () => {
+			await storeA.initialize()
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+			const consoleError = vi.spyOn(console, "error").mockImplementation(() => {})
+			try {
+				await storeA.upsert(makeHistoryItem({ id: "task-1" }))
+				indexReadHook.error = Object.assign(new Error("simulated contention"), { code: "EBUSY" })
+
+				// Drive three failures so a 4 s retry timer is pending before the next mutation.
+				await vi.advanceTimersByTimeAsync(2000)
+				await internals(storeA).indexWriteChain
+				await vi.advanceTimersByTimeAsync(1000)
+				await internals(storeA).indexWriteChain
+				await vi.advanceTimersByTimeAsync(2000)
+				await internals(storeA).indexWriteChain
+
+				indexReadHook.error = null
+				await storeA.upsert(makeHistoryItem({ id: "task-2" }))
+
+				await vi.advanceTimersByTimeAsync(1999)
+				await expect(fs.access(path.join(tmpDir, "tasks", "_index.json"))).rejects.toThrow()
+
+				await vi.advanceTimersByTimeAsync(1)
+				vi.useRealTimers()
+				await internals(storeA).indexWriteChain
+			} finally {
+				consoleError.mockRestore()
+			}
+
+			const entries = await readIndexEntries()
+			expect([...entries.keys()].sort()).toEqual(["task-1", "task-2"])
+		})
+
+		it("flushIndex() leaves a pending retry timer in place", async () => {
+			await storeA.initialize()
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+			const consoleError = vi.spyOn(console, "error").mockImplementation(() => {})
+			try {
+				await storeA.upsert(makeHistoryItem({ id: "task-1" }))
+				indexReadHook.error = Object.assign(new Error("simulated contention"), { code: "EBUSY" })
+				await vi.advanceTimersByTimeAsync(2000)
+				await internals(storeA).indexWriteChain
+
+				indexReadHook.error = Object.assign(new Error("flush failure"), { code: "EBUSY" })
+				await expect(storeA.flushIndex()).rejects.toThrow("flush failure")
+				expect(internals(storeA).indexWriteTimer).not.toBeNull()
+
+				indexReadHook.error = null
+				await vi.advanceTimersByTimeAsync(1000)
+				vi.useRealTimers()
+				await internals(storeA).indexWriteChain
+			} finally {
+				consoleError.mockRestore()
+			}
+			expect((await readIndexEntries()).has("task-1")).toBe(true)
+		})
+
+		it("R10(c): dispose stops retries and later mutations arm nothing", async () => {
+			await storeA.initialize()
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+			const consoleError = vi.spyOn(console, "error").mockImplementation(() => {})
+			try {
+				await storeA.upsert(makeHistoryItem({ id: "task-1" }))
+				indexReadHook.error = Object.assign(new Error("simulated contention"), { code: "EBUSY" })
+				await vi.advanceTimersByTimeAsync(2000)
+				await internals(storeA).indexWriteChain
+				expect(internals(storeA).indexWriteTimer).not.toBeNull()
+
+				await storeA.dispose()
+				expect(internals(storeA).indexWriteTimer).toBeNull()
+
+				const readsAfterDispose = indexReadHook.count
+				await vi.advanceTimersByTimeAsync(30000)
+				await internals(storeA).indexWriteChain
+				expect(indexReadHook.count).toBe(readsAfterDispose)
+
+				await storeA.upsert(makeHistoryItem({ id: "task-after-dispose" }))
+				expect(internals(storeA).indexWriteTimer).toBeNull()
+			} finally {
+				consoleError.mockRestore()
+			}
+		})
+
+		it("R11(a): dispose awaits final flush through 15 s of contention and preserves both windows' changes", async () => {
+			await storeA.initialize()
+			await storeB.initialize()
+			await storeA.upsert(makeHistoryItem({ id: "task-a" }))
+			await storeB.upsert(makeHistoryItem({ id: "task-b" }))
+			await storeB.flushIndex()
+
+			const mergeLockTarget = path.join(tmpDir, "tasks", "_index.merge")
+			const releaseExternalLock = await lockfile.lock(mergeLockTarget, {
+				stale: 31000,
+				update: 10000,
+				realpath: false,
+			})
+			try {
+				vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+				let disposed = false
+				const disposePromise = storeA.dispose().then(() => {
+					disposed = true
+				})
+
+				const waitedMs = await driveFakeTimersWithRealIo(15000, () => disposed)
+				expect(waitedMs).toBe(15000)
+				expect(disposed).toBe(false)
+
+				await releaseExternalLock()
+				await driveFakeTimersWithRealIo(1000, () => disposed)
+				await disposePromise
+				expect(disposed).toBe(true)
+			} finally {
+				vi.useRealTimers()
+				await releaseExternalLock().catch(() => {})
+			}
+
+			const entries = await readIndexEntries()
+			expect([...entries.keys()].sort()).toEqual(["task-a", "task-b"])
+		})
+
+		it("R11(b): dispose awaits the final flush, never rejects, and returns the first call's promise", async () => {
+			await storeA.initialize()
+			await storeA.upsert(makeHistoryItem({ id: "task-1" }))
+			const first = storeA.dispose()
+			expect(storeA.dispose()).toBe(first)
+			await first
+			expect((await readIndexEntries()).has("task-1")).toBe(true)
+
+			await storeB.initialize()
+			await storeB.upsert(makeHistoryItem({ id: "task-2" }))
+			const consoleError = vi.spyOn(console, "error").mockImplementation(() => {})
+			try {
+				vi.mocked(getStorageBasePath).mockRejectedValueOnce(new Error("disk full"))
+				await expect(storeB.dispose()).resolves.toBeUndefined()
+				expect(consoleError).toHaveBeenCalled()
+			} finally {
+				consoleError.mockRestore()
+			}
+			// Shared index remains valid JSON after the failed final flush.
+			expect((await readIndexEntries()).has("task-1")).toBe(true)
+		})
+
+		it("R11: disposeAll() reaches a store whose final flush is already in flight", async () => {
+			await storeA.initialize()
+			await storeA.upsert(makeHistoryItem({ id: "task-1" }))
+			const releaseExternalLock = await lockfile.lock(path.join(tmpDir, "tasks", "_index.merge"), {
+				realpath: false,
+			})
+			try {
+				const providerDispose = storeA.dispose()
+				let allDone = false
+				const all = TaskHistoryStore.disposeAll().then(() => {
+					allDone = true
+				})
+				await new Promise((resolve) => setTimeout(resolve, 50))
+				expect(allDone).toBe(false)
+				await releaseExternalLock()
+				await Promise.all([providerDispose, all])
+			} finally {
+				await releaseExternalLock().catch(() => {})
+			}
+			expect((await readIndexEntries()).has("task-1")).toBe(true)
+		})
 	})
 })
