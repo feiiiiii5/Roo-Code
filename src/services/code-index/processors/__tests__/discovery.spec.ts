@@ -15,7 +15,12 @@ import { findStartupDirectoryLinks } from "../../discovery"
 import { listFiles } from "../../../glob/list-files"
 import { safeWriteJson } from "../../../../utils/safeWriteJson"
 
-vi.mock("../../../../utils/path", () => ({ getWorkspacePathForContext: (directory: string) => directory }))
+const pathMock = vi.hoisted(() => ({ firstFolder: undefined as string | undefined }))
+// Simulates `rootResolution: firstFolder` pinning other tools' root to a different folder.
+vi.mock("../../../../utils/path", () => ({
+	getWorkspacePathForContext: (directory: string) => pathMock.firstFolder ?? directory,
+	getWorkspacePath: () => pathMock.firstFolder ?? "",
+}))
 vi.mock("../../../glob/list-files", () => ({ listFiles: vi.fn() }))
 vi.mock("../../../../utils/safeWriteJson", () => ({ safeWriteJson: vi.fn(async () => {}) }))
 vi.mock("vscode", () => ({
@@ -147,6 +152,7 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+	pathMock.firstFolder = undefined
 	watcher.dispose()
 	await cache.flush()
 	await fs.promises.rm(fixture, { recursive: true, force: true })
@@ -272,6 +278,48 @@ it("uses one outside key through scan, watched replacement, failure, deletion an
 	await scanner.scanDirectory(workspace)
 	expect(points.size).toBe(0)
 	expect(cache.getTrackedPaths()).toEqual([])
+})
+
+it("keys a non-first folder's files relative to the manager root when firstFolder pins another folder", async () => {
+	pathMock.firstFolder = path.join(fixture, "first-folder")
+	const inside = path.join(workspace, "src", "b.ts")
+	const external = path.join(outside, "sample.ts")
+	await fs.promises.mkdir(path.dirname(inside))
+	await fs.promises.writeFile(inside, "export const b = 1")
+	await fs.promises.writeFile(external, "export const value = 1")
+	vi.mocked(listFiles).mockResolvedValue([[inside, external], false])
+	const keys = () => [...points.values()].map((point) => point.payload.filePath).sort()
+	expect(toIndexPath(inside, workspace)).toBe(path.join("src", "b.ts"))
+	const expectedKeys = [path.join("src", "b.ts"), external].sort()
+
+	const first = await scanner.scanDirectory(workspace, vi.fn())
+	expect(first.incompleteFiles).toEqual([])
+	expect(keys()).toEqual(expectedKeys)
+	expect(failures.list()).toEqual([])
+	expect(Object.keys(cache.getAllHashes()).sort()).toEqual(expectedKeys)
+	expect(cache.getOpenFiles()).toEqual({})
+
+	parser.parseFile.mockClear()
+	const repeat = await scanner.scanDirectory(workspace, vi.fn())
+	expect(repeat.stats).toEqual({ processed: 0, skipped: 2 })
+	expect(parser.parseFile).not.toHaveBeenCalled()
+	expect(keys()).toEqual(expectedKeys)
+
+	await fs.promises.writeFile(inside, "export const b = 2")
+	expect((await watcher.processFile(inside)).status).toBe("success")
+	expect(keys()).toEqual(expectedKeys)
+	expect(
+		[...points.values()].find((point) => point.payload.filePath === path.join("src", "b.ts"))?.payload.codeChunk,
+	).toBe("export const b = 2")
+	expect(failures.list()).toEqual([])
+	expect(cache.getOpenFiles()).toEqual({})
+
+	vi.mocked(listFiles).mockResolvedValue([[], false])
+	const cleanup = await scanner.scanDirectory(workspace, vi.fn())
+	expect(cleanup.incompleteFiles).toEqual([])
+	expect(points.size).toBe(0)
+	expect(cache.getTrackedPaths()).toEqual([])
+	expect(failures.list()).toEqual([])
 })
 
 it("fails closed when the access matcher throws", async () => {

@@ -4,7 +4,6 @@ import { createDiscoveryContext, toIndexPath, type DiscoveryContext } from "../.
 import { isIndexDiscoveryPathEligible } from "../discovery"
 import { stat } from "fs/promises"
 import * as path from "path"
-import { getWorkspacePathForContext } from "../../../utils/path"
 import { scannerExtensions } from "../shared/supported-extensions"
 import * as vscode from "vscode"
 import { ICodeParser, IEmbedder, IVectorStore, IDirectoryScanner } from "../interfaces"
@@ -88,7 +87,8 @@ export class DirectoryScanner implements IDirectoryScanner {
 			throwIfAborted(signal)
 			const incompleteFiles = new Set<string>()
 			this.incompleteFiles = incompleteFiles
-			const scanWorkspace = getWorkspacePathForContext(directory)
+			// The caller passes its manager's root; re-resolving it via `firstFolder` would key a non-first folder's files absolutely.
+			const scanWorkspace = directory
 			this.discoveryContext ??= this.getDiscoveryContext?.() ?? createDiscoveryContext(scanWorkspace)
 			const discoveryContext = await this.discoveryContext
 			throwIfAborted(signal)

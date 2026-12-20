@@ -33,8 +33,6 @@ import { definePacingContracts } from "./pacing-contracts"
 
 vi.mock("../../../../i18n", () => ({ t: (key: string) => key }))
 
-vi.mock("../../../../utils/path", () => ({ getWorkspacePathForContext: (directory: string) => directory }))
-
 const storage = vi.hoisted(() => ({ snapshot: undefined as any, save: vi.fn() }))
 vi.mock("../../../../utils/safeWriteJson", () => ({
 	safeWriteJson: (...parameters: any[]) => storage.save(...parameters),
