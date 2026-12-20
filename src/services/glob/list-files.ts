@@ -38,7 +38,7 @@ interface ScanContext {
  * @param dirPath - Directory path to list files from
  * @param recursive - Whether to recursively list files in subdirectories
  * @param limit - Maximum number of files to return
- * @returns Tuple of [file paths array, whether the limit was reached]
+ * @returns Tuple of [file paths array, whether the limit was reached, blocked paths, true only when a ripgrep call timed out]
  */
 export async function listFiles(
 	dirPath: string,
@@ -46,7 +46,7 @@ export async function listFiles(
 	limit: number,
 	discoveryContext?: DiscoveryContext,
 	showRooIgnoredFiles = false,
-): Promise<[string[], boolean, string[]?]> {
+): Promise<[string[], boolean, string[]?, true?]> {
 	// Early return for limit of 0 - no need to scan anything
 	if (limit === 0) {
 		return [[], false]
@@ -88,16 +88,31 @@ export async function listFiles(
 	const files: string[] = []
 	const directories: string[] = []
 	let firstLevelDirs: string[] = []
+	let timedOut = false
+	const onTimeout = () => {
+		timedOut = true
+	}
 
 	if (requestedRoot) {
-		const included = await listIncludedRoot(rgPath, absolutePath, recursive, limit, requestedRoot, context, allowed)
+		const included = await listIncludedRoot(
+			rgPath,
+			absolutePath,
+			recursive,
+			limit,
+			requestedRoot,
+			context,
+			allowed,
+			onTimeout,
+		)
 		files.push(...included.files)
 		directories.push(...included.directories)
 		firstLevelDirs = included.directories.filter((entry) =>
 			arePathsEqual(path.dirname(path.resolve(entry)), absolutePath),
 		)
 	} else {
-		files.push(...(await listFilesWithRipgrep(rgPath, dirPath, recursive, limit, context.options, allowed)))
+		files.push(
+			...(await listFilesWithRipgrep(rgPath, dirPath, recursive, limit, context.options, allowed, onTimeout)),
+		)
 		const ignoreInstance = context.options.respectGitignore ? await createIgnoreInstance(dirPath) : ignore()
 		directories.push(...(await listFilteredDirectories(dirPath, recursive, ignoreInstance, limit, allowed)))
 		firstLevelDirs = directories.filter((entry) => arePathsEqual(path.dirname(path.resolve(entry)), absolutePath))
@@ -111,7 +126,7 @@ export async function listFiles(
 		if (!allowed(rootEntry) || !isIncludedRootGitEligible(rootEntry, root, context.options)) continue
 		directories.push(rootEntry)
 		if (recursive && root !== requestedRoot) {
-			const included = await listIncludedRoot(rgPath, root.root, true, limit, root, context, allowed)
+			const included = await listIncludedRoot(rgPath, root.root, true, limit, root, context, allowed, onTimeout)
 			files.push(...included.files)
 			directories.push(...included.directories)
 		}
@@ -123,7 +138,9 @@ export async function listFiles(
 			? ensureFirstLevelDirectoriesIncluded(results, firstLevelDirs, limit)
 			: [results, limitReached]
 	// Without locked display, [] tells the scanner access was checked; unchecked returns must omit it.
-	return [entries, didHitLimit, legacyOutsideRequest ? undefined : [...blockedPaths]]
+	const checkedBlockedPaths = legacyOutsideRequest ? undefined : [...blockedPaths]
+	// The timeout flag is appended only when set so existing callers' tuple shapes stay unchanged.
+	return timedOut ? [entries, didHitLimit, checkedBlockedPaths, true] : [entries, didHitLimit, checkedBlockedPaths]
 }
 
 export function buildIncludedRootArgs(relativeTarget: string, options: DiscoveryOptions): string[] {
@@ -143,6 +160,7 @@ async function listIncludedRoot(
 	root: IncludedRoot,
 	context: DiscoveryContext,
 	allowed: (entry: string) => boolean,
+	onTimeout?: () => void,
 ): Promise<{ files: string[]; directories: string[] }> {
 	const relativeTarget = path.relative(root.root, directoryPath) || "."
 	const args = [
@@ -150,7 +168,14 @@ async function listIncludedRoot(
 		...(recursive ? [] : ["--maxdepth", "1"]),
 		...buildIncludedRootArgs(relativeTarget, context.options),
 	]
-	const paths = await execRipgrep(rgPath, args, limit, root.root, (entry) => allowed(path.resolve(root.root, entry)))
+	const paths = await execRipgrep(
+		rgPath,
+		args,
+		limit,
+		root.root,
+		(entry) => allowed(path.resolve(root.root, entry)),
+		onTimeout,
+	)
 	const files = paths.map((entry) => path.resolve(root.root, entry))
 	const directories: string[] = []
 	const pending = [directoryPath]
@@ -286,12 +311,18 @@ async function listFilesWithRipgrep(
 	limit: number,
 	options: DiscoveryOptions,
 	allowed: (entry: string) => boolean,
+	onTimeout?: () => void,
 ): Promise<string[]> {
 	const rgArgs = buildRipgrepArgs(dirPath, recursive)
 	if (!options.respectGitignore && !rgArgs.includes("--no-ignore-vcs")) rgArgs.unshift("--no-ignore-vcs")
 
-	const relativePaths = await execRipgrep(rgPath, rgArgs, limit, undefined, (entry) =>
-		allowed(path.resolve(dirPath, entry)),
+	const relativePaths = await execRipgrep(
+		rgPath,
+		rgArgs,
+		limit,
+		undefined,
+		(entry) => allowed(path.resolve(dirPath, entry)),
+		onTimeout,
 	)
 
 	// Convert relative paths from ripgrep to absolute paths
@@ -745,6 +776,7 @@ async function execRipgrep(
 	limit: number,
 	cwd?: string,
 	allowed: (entry: string) => boolean = () => true,
+	onTimeout?: () => void,
 ): Promise<string[]> {
 	return new Promise((resolve, reject) => {
 		const rgProcess = cwd ? childProcess.spawn(rgPath, args, { cwd }) : childProcess.spawn(rgPath, args)
@@ -753,6 +785,7 @@ async function execRipgrep(
 
 		// Set timeout to avoid hanging
 		const timeoutId = setTimeout(() => {
+			onTimeout?.()
 			rgProcess.kill()
 			console.warn("ripgrep timed out, returning partial results")
 		}, 10_000)

@@ -244,6 +244,62 @@ describe("DirectoryScanner", () => {
 			expect(mockCacheManager.completeRemoval).toHaveBeenCalledWith("old/file.js")
 		})
 
+		it.each([
+			{ reason: "limit", listing: [["test/file1.js", "test/gone.js"], true] },
+			{ reason: "timeout", listing: [["test/file1.js", "test/gone.js"], false, undefined, true] },
+		])("keeps unlisted indexed files when the listing stopped on $reason", async ({ reason, listing }) => {
+			const { listFiles } = await import("../../../glob/list-files")
+			const { codeIndexLog } = await import("../../code-index-log")
+			vi.mocked(codeIndexLog.warn).mockClear()
+			vi.mocked(listFiles).mockResolvedValue(listing as any)
+			;(mockCacheManager.getAllHashes as any).mockReturnValue({ "old/file.js": "a", "test/gone.js": "b" })
+			vi.mocked(stat).mockImplementation(async (filePath) => {
+				if (filePath === "test/gone.js") throw Object.assign(new Error("missing"), { code: "ENOENT" })
+				return mockStats
+			})
+
+			const result = await scanner.scanDirectory("/test")
+			expect(mockVectorStore.deletePointsByFilePath).not.toHaveBeenCalledWith("old/file.js", expect.any(Number))
+			expect(mockVectorStore.deletePointsByFilePath).toHaveBeenCalledWith("test/gone.js", expect.any(Number))
+			expect(mockCacheManager.invalidateFile).not.toHaveBeenCalledWith("old/file.js")
+			expect(result.incompleteFiles).not.toContain("old/file.js")
+			expect(codeIndexLog.warn).toHaveBeenCalledOnce()
+			expect(codeIndexLog.warn).toHaveBeenCalledWith(
+				"File listing was incomplete; keeping unlisted indexed files",
+				expect.objectContaining({ reasons: [reason] }),
+			)
+		})
+
+		it("names both reasons when the listing hit its limit and timed out", async () => {
+			const { listFiles } = await import("../../../glob/list-files")
+			const { codeIndexLog } = await import("../../code-index-log")
+			vi.mocked(codeIndexLog.warn).mockClear()
+			vi.mocked(listFiles).mockResolvedValue([["test/file1.js"], true, undefined, true])
+			;(mockCacheManager.getAllHashes as any).mockReturnValue({ "old/file.js": "a" })
+
+			await scanner.scanDirectory("/test")
+			expect(mockVectorStore.deletePointsByFilePath).not.toHaveBeenCalledWith("old/file.js", expect.any(Number))
+			expect(codeIndexLog.warn).toHaveBeenCalledWith(
+				"File listing was incomplete; keeping unlisted indexed files",
+				expect.objectContaining({ reasons: ["limit", "timeout"] }),
+			)
+		})
+
+		it("removes unlisted indexed files without a warning when the listing completed", async () => {
+			const { listFiles } = await import("../../../glob/list-files")
+			const { codeIndexLog } = await import("../../code-index-log")
+			vi.mocked(codeIndexLog.warn).mockClear()
+			vi.mocked(listFiles).mockResolvedValue([["test/file1.js"], false, []])
+			;(mockCacheManager.getAllHashes as any).mockReturnValue({ "old/file.js": "a" })
+
+			await scanner.scanDirectory("/test")
+			expect(mockVectorStore.deletePointsByFilePath).toHaveBeenCalledWith("old/file.js", expect.any(Number))
+			expect(codeIndexLog.warn).not.toHaveBeenCalledWith(
+				"File listing was incomplete; keeping unlisted indexed files",
+				expect.anything(),
+			)
+		})
+
 		it("should filter out files in hidden directories", async () => {
 			const { listFiles } = await import("../../../glob/list-files")
 			// Mock listFiles to return files including some in hidden directories

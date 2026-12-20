@@ -92,7 +92,7 @@ export class DirectoryScanner implements IDirectoryScanner {
 			this.discoveryContext ??= this.getDiscoveryContext?.() ?? createDiscoveryContext(scanWorkspace)
 			const discoveryContext = await this.discoveryContext
 			throwIfAborted(signal)
-			const [allPaths, , blockedPaths] = await listFiles(
+			const [allPaths, didHitLimit, blockedPaths, timedOut] = await listFiles(
 				directory,
 				true,
 				MAX_LIST_FILES_LIMIT_CODE_INDEX,
@@ -112,6 +112,18 @@ export class DirectoryScanner implements IDirectoryScanner {
 						),
 				),
 			)
+			// A truncated or timed-out listing omits files that still exist, and ripgrep's order varies between scans.
+			// Removing unlisted files would delete and re-index a different subset on every scan.
+			const incompleteReasons = [...(didHitLimit ? ["limit"] : []), ...(timedOut ? ["timeout"] : [])]
+			const listedPaths = incompleteReasons.length ? new Set(selectedPaths) : undefined
+			if (listedPaths) {
+				codeIndexLog.warn("File listing was incomplete; keeping unlisted indexed files", {
+					reasons: incompleteReasons,
+					limit: MAX_LIST_FILES_LIMIT_CODE_INDEX,
+				})
+			}
+			const isRemoved = (filePath: string) =>
+				!selectedPaths.has(filePath) && (!listedPaths || listedPaths.has(filePath))
 			// Discovery precedes dispatch so stopping during a read or parse still reports partial work.
 			for (const filePath of selectedPaths) incompleteFiles.add(filePath)
 			const trackedPaths = new Set([
@@ -119,7 +131,7 @@ export class DirectoryScanner implements IDirectoryScanner {
 				...this.failures.list().map((failure) => path.resolve(scanWorkspace, failure.path)),
 			])
 			for (const filePath of trackedPaths) {
-				if (!selectedPaths.has(filePath)) incompleteFiles.add(filePath)
+				if (isRemoved(filePath)) incompleteFiles.add(filePath)
 			}
 
 			const writer = new FileIndexWriter(
@@ -254,7 +266,7 @@ export class DirectoryScanner implements IDirectoryScanner {
 			checkActive()
 
 			const removedPaths = [...new Set([...trackedPaths, ...this.cacheManager.getTrackedPaths()])].filter(
-				(filePath) => !selectedPaths.has(filePath),
+				isRemoved,
 			)
 			for (const filePath of removedPaths) incompleteFiles.add(filePath)
 			await processPaths(removedPaths, async (filePath) => {
