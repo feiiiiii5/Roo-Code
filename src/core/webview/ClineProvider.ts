@@ -632,7 +632,7 @@ export class ClineProvider
 		}
 	}
 
-	async removeClineFromStack() {
+	async removeClineFromStack(options?: { releaseAwaitingParent?: boolean }) {
 		if (this.clineStack.length === 0) {
 			return
 		}
@@ -641,6 +641,13 @@ export class ClineProvider
 		let task = this.clineStack.pop()
 
 		if (task) {
+			const poppedId = task.taskId
+			const parentId = task.parentTaskId
+			// Rule B: a stored `delegated` task is not an active child, so leaving it releases nothing.
+			const releaseParent =
+				options?.releaseAwaitingParent &&
+				parentId &&
+				this.taskHistoryStore?.get(poppedId)?.status !== "delegated"
 			task.emit(RooCodeEventName.TaskUnfocused)
 
 			try {
@@ -664,7 +671,44 @@ export class ClineProvider
 			// Make sure no reference kept, once promises end it will be
 			// garbage collected.
 			task = undefined
+
+			// After the abort: the child's closing save must not overwrite the release.
+			if (releaseParent) {
+				await this.releaseAwaitingParent(parentId, poppedId)
+			}
 		}
+	}
+
+	private async releaseAwaitingParent(parentId: string, childId: string) {
+		try {
+			const released = await this.taskHistoryStore.updateIfPresent(parentId, (parent) =>
+				parent.status === "delegated" && parent.awaitingChildId === childId
+					? { status: "active", awaitingChildId: undefined }
+					: undefined,
+			)
+			if (released) {
+				this.log(`[removeClineFromStack] released parent ${parentId} from awaiting left child ${childId}`)
+				this.recentTasksCache = undefined
+				this.notifyHistoryEntryWritten(parentId)
+			}
+		} catch (error) {
+			this.log(
+				`[removeClineFromStack] failed to release parent ${parentId}: ${
+					error instanceof Error ? error.message : String(error)
+				}`,
+			)
+		}
+	}
+
+	// The opened task saves with the status it is built with, so build it from the post-release record.
+	private async popForHistoryOpen<T extends HistoryItem>(
+		historyItem: T,
+		options?: { releaseAwaitingParent?: boolean },
+	): Promise<T> {
+		await this.removeClineFromStack(options)
+		if (!options?.releaseAwaitingParent) return historyItem
+		const stored = this.taskHistoryStore.get(historyItem.id)
+		return stored ? { ...historyItem, status: stored.status, awaitingChildId: stored.awaitingChildId } : historyItem
 	}
 
 	getTaskStackSize(): number {
@@ -1207,7 +1251,12 @@ export class ClineProvider
 
 	public async createTaskWithHistoryItem(
 		historyItem: HistoryItem & { rootTask?: Task; parentTask?: Task },
-		options?: { startTask?: boolean; expectedSession?: Task; pendingEditOwner?: PendingEditOperation },
+		options?: {
+			startTask?: boolean
+			expectedSession?: Task
+			pendingEditOwner?: PendingEditOperation
+			releaseAwaitingParent?: boolean
+		},
 	) {
 		if (options?.expectedSession) {
 			try {
@@ -1231,7 +1280,9 @@ export class ClineProvider
 		const isRehydratingCurrentTask = currentTask && currentTask.taskId === historyItem.id
 
 		if (!isRehydratingCurrentTask) {
-			await this.removeClineFromStack()
+			historyItem = await this.popForHistoryOpen(historyItem, {
+				releaseAwaitingParent: options?.releaseAwaitingParent,
+			})
 		}
 
 		// If the history item has a saved mode, restore it and its associated API configuration.
@@ -2298,7 +2349,7 @@ export class ClineProvider
 		if (id !== this.getCurrentTask()?.taskId) {
 			// Non-current task.
 			const { historyItem } = await this.getTaskWithId(id)
-			await this.createTaskWithHistoryItem(historyItem) // Clears existing task.
+			await this.createTaskWithHistoryItem(historyItem, { releaseAwaitingParent: true }) // Clears existing task.
 		}
 
 		await this.postMessageToWebview({ type: "action", action: "chatButtonClicked" })
@@ -3107,12 +3158,12 @@ export class ClineProvider
 			this.resetInstanceSelectionToSeeds()
 		})
 		await this.customModesManager.resetCustomModes()
-		await this.removeClineFromStack()
+		await this.removeClineFromStack({ releaseAwaitingParent: true })
 		await this.postStateToWebview()
 		// Other views drop their tasks too, so no old API key stays in memory.
 		for (const instance of ClineProvider.otherInstances(this)) {
 			try {
-				await instance.removeClineFromStack()
+				await instance.removeClineFromStack({ releaseAwaitingParent: true })
 			} catch (error) {
 				this.log(`resetState: failed to stop a view's task: ${error}`)
 			}
@@ -3331,7 +3382,7 @@ export class ClineProvider
 		// Single-open-task invariant: always enforce for user-initiated top-level tasks
 		if (!parentTask) {
 			try {
-				await this.removeClineFromStack()
+				await this.removeClineFromStack({ releaseAwaitingParent: true })
 			} catch {
 				// Non-fatal
 			}
@@ -3479,11 +3530,11 @@ export class ClineProvider
 
 	// Clear the current task without treating it as a subtask.
 	// This is used when the user cancels a task that is not a subtask.
-	public async clearTask(): Promise<void> {
+	public async clearTask(options?: { releaseAwaitingParent?: boolean }): Promise<void> {
 		if (this.clineStack.length > 0) {
 			const task = this.clineStack[this.clineStack.length - 1]
 			console.log(`[clearTask] clearing task ${task.taskId}.${task.instanceId}`)
-			await this.removeClineFromStack()
+			await this.removeClineFromStack(options)
 		}
 	}
 

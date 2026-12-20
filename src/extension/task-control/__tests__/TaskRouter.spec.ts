@@ -130,7 +130,9 @@ describe("TaskRouter.reopen", () => {
 
 		expect(await router.reopen("saved")).toEqual({ taskId: "saved", ok: true, result: { reopened: true } })
 		expect(openTab).toHaveBeenCalledOnce()
-		expect(newTab.createTaskWithHistoryItem).toHaveBeenCalledWith(expect.objectContaining({ id: "saved" }))
+		expect(newTab.createTaskWithHistoryItem).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ id: "saved" }),
+		)
 		expect(sidebar.createTaskWithHistoryItem).not.toHaveBeenCalled()
 	})
 
