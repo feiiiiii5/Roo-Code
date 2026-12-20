@@ -135,13 +135,72 @@ describe("listing discovery", () => {
 			expect(kill).not.toHaveBeenCalled()
 			await vi.advanceTimersByTimeAsync(1)
 			expect(kill).toHaveBeenCalledOnce()
-			const [entries] = await pending
-			expect(entries).toContain(path.join(outside, "visible.ts"))
+			const result = await pending
+			expect(result[0]).toContain(path.join(outside, "visible.ts"))
+			expect(result[3]).toBe(true)
 			expect(warn).toHaveBeenCalledWith("ripgrep timed out, returning partial results")
 		} finally {
 			warn.mockRestore()
 			vi.useRealTimers()
 		}
+	})
+
+	it.each([
+		["workspace", 0],
+		["included root", 1],
+	])(
+		"sets the timeout element when listing workspace and the %s ripgrep call times out",
+		async (_label, hangIndex) => {
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+			const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
+			try {
+				const kill = vi.fn()
+				let spawnIndex = 0
+				vi.mocked(childProcess.spawn).mockImplementation(() => {
+					const callIndex = spawnIndex++
+					const rgProcess = Object.assign(new EventEmitter(), {
+						stdout: new EventEmitter(),
+						stderr: new EventEmitter(),
+						kill: callIndex === hangIndex ? kill : vi.fn(),
+					})
+					const output = callIndex === 0 ? `${path.join(workspace, "local.ts")}\n` : "./visible.ts\n"
+					if (callIndex === hangIndex) {
+						kill.mockImplementation(() => queueMicrotask(() => rgProcess.emit("close", null)))
+						queueMicrotask(() => rgProcess.stdout.emit("data", Buffer.from(output)))
+					} else {
+						queueMicrotask(() => {
+							rgProcess.stdout.emit("data", Buffer.from(output))
+							rgProcess.emit("close", 0)
+						})
+					}
+					return rgProcess as unknown as childProcess.ChildProcess
+				})
+				const pending = listFiles(workspace, true, 100, context)
+				while (vi.mocked(childProcess.spawn).mock.calls.length <= hangIndex) {
+					await new Promise((resolve) => setImmediate(resolve))
+				}
+				await vi.advanceTimersByTimeAsync(10_000)
+				const result = await pending
+				expect(kill).toHaveBeenCalledOnce()
+				expect(result[0]).toEqual(
+					expect.arrayContaining([path.join(workspace, "local.ts"), path.join(outside, "visible.ts")]),
+				)
+				expect(result[3]).toBe(true)
+				expect(warn).toHaveBeenCalledWith("ripgrep timed out, returning partial results")
+			} finally {
+				warn.mockRestore()
+				vi.useRealTimers()
+			}
+		},
+	)
+
+	it.each([
+		["completes", "visible.ts\n", 100],
+		["stops at its limit", "a.ts\nb.ts\nc.ts\n", 1],
+	])("omits the timeout element when ripgrep %s", async (_label, output, limit) => {
+		outputs = [output]
+		const result = await listFiles(outside, true, limit, context)
+		expect(result).toHaveLength(3)
 	})
 
 	it.each([false, true])(

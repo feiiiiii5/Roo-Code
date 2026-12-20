@@ -92,7 +92,7 @@ export class DirectoryScanner implements IDirectoryScanner {
 			this.discoveryContext ??= this.getDiscoveryContext?.() ?? createDiscoveryContext(scanWorkspace)
 			const discoveryContext = await this.discoveryContext
 			throwIfAborted(signal)
-			const [allPaths, didHitLimit, blockedPaths] = await listFiles(
+			const [allPaths, didHitLimit, blockedPaths, timedOut] = await listFiles(
 				directory,
 				true,
 				MAX_LIST_FILES_LIMIT_CODE_INDEX,
@@ -112,11 +112,13 @@ export class DirectoryScanner implements IDirectoryScanner {
 						),
 				),
 			)
-			// A truncated listing omits files that still exist, and ripgrep's order varies between scans.
+			// A truncated or timed-out listing omits files that still exist, and ripgrep's order varies between scans.
 			// Removing unlisted files would delete and re-index a different subset on every scan.
-			const listedPaths = didHitLimit ? new Set(selectedPaths) : undefined
+			const incompleteReasons = [...(didHitLimit ? ["limit"] : []), ...(timedOut ? ["timeout"] : [])]
+			const listedPaths = incompleteReasons.length ? new Set(selectedPaths) : undefined
 			if (listedPaths) {
-				codeIndexLog.warn("File listing reached its limit; keeping unlisted indexed files", {
+				codeIndexLog.warn("File listing was incomplete; keeping unlisted indexed files", {
+					reasons: incompleteReasons,
 					limit: MAX_LIST_FILES_LIMIT_CODE_INDEX,
 				})
 			}
