@@ -1,4 +1,3 @@
-vi.mock("../../../../utils/path", () => ({ getWorkspacePathForContext: () => process.cwd() }))
 import "../../__tests__/mock-discovery"
 // npx vitest services/code-index/processors/__tests__/scanner.spec.ts
 
@@ -60,6 +59,8 @@ vi.mock("ignore")
 vi.mock("../../../glob/list-files", () => ({
 	listFiles: vi.fn(),
 }))
+
+const workspaceRoot = process.cwd()
 
 describe("DirectoryScanner", () => {
 	let scanner: DirectoryScanner
@@ -180,7 +181,7 @@ describe("DirectoryScanner", () => {
 			}
 			vi.mocked(stat).mockResolvedValueOnce(largeFileStats)
 
-			const result = await scanner.scanDirectory("/test")
+			const result = await scanner.scanDirectory(workspaceRoot)
 			expect(result.stats.skipped).toBe(1)
 			expect(mockCodeParser.parseFile).not.toHaveBeenCalled()
 		})
@@ -211,7 +212,7 @@ describe("DirectoryScanner", () => {
 			]
 			;(mockCodeParser.parseFile as any).mockResolvedValue(mockBlocks)
 
-			const result = await scannerNoEmbeddings.scanDirectory("/test")
+			const result = await scannerNoEmbeddings.scanDirectory(workspaceRoot)
 			expect(result.stats.processed).toBe(1)
 		})
 
@@ -230,7 +231,7 @@ describe("DirectoryScanner", () => {
 			]
 			;(mockCodeParser.parseFile as any).mockResolvedValue(mockBlocks)
 
-			await scanner.scanDirectory("/test")
+			await scanner.scanDirectory(workspaceRoot)
 			expect(mockEmbedder.createEmbeddings).toHaveBeenCalled()
 			expect(mockVectorStore.upsertPoints).toHaveBeenCalled()
 		})
@@ -238,7 +239,7 @@ describe("DirectoryScanner", () => {
 		it("should delete points for removed files", async () => {
 			;(mockCacheManager.getAllHashes as any).mockReturnValue({ "old/file.js": "old-hash" })
 
-			await scanner.scanDirectory("/test")
+			await scanner.scanDirectory(workspaceRoot)
 			expect(mockVectorStore.deletePointsByFilePath).toHaveBeenCalledWith("old/file.js", expect.any(Number))
 			expect(mockCacheManager.invalidateFile).toHaveBeenCalledWith("old/file.js")
 			expect(mockCacheManager.completeRemoval).toHaveBeenCalledWith("old/file.js")
@@ -258,7 +259,7 @@ describe("DirectoryScanner", () => {
 				return mockStats
 			})
 
-			const result = await scanner.scanDirectory("/test")
+			const result = await scanner.scanDirectory(workspaceRoot)
 			expect(mockVectorStore.deletePointsByFilePath).not.toHaveBeenCalledWith("old/file.js", expect.any(Number))
 			expect(mockVectorStore.deletePointsByFilePath).toHaveBeenCalledWith("test/gone.js", expect.any(Number))
 			expect(mockCacheManager.invalidateFile).not.toHaveBeenCalledWith("old/file.js")
@@ -277,7 +278,7 @@ describe("DirectoryScanner", () => {
 			vi.mocked(listFiles).mockResolvedValue([["test/file1.js"], true, undefined, true])
 			;(mockCacheManager.getAllHashes as any).mockReturnValue({ "old/file.js": "a" })
 
-			await scanner.scanDirectory("/test")
+			await scanner.scanDirectory(workspaceRoot)
 			expect(mockVectorStore.deletePointsByFilePath).not.toHaveBeenCalledWith("old/file.js", expect.any(Number))
 			expect(codeIndexLog.warn).toHaveBeenCalledWith(
 				"File listing was incomplete; keeping unlisted indexed files",
@@ -292,7 +293,7 @@ describe("DirectoryScanner", () => {
 			vi.mocked(listFiles).mockResolvedValue([["test/file1.js"], false, []])
 			;(mockCacheManager.getAllHashes as any).mockReturnValue({ "old/file.js": "a" })
 
-			await scanner.scanDirectory("/test")
+			await scanner.scanDirectory(workspaceRoot)
 			expect(mockVectorStore.deletePointsByFilePath).toHaveBeenCalledWith("old/file.js", expect.any(Number))
 			expect(codeIndexLog.warn).not.toHaveBeenCalledWith(
 				"File listing was incomplete; keeping unlisted indexed files",
@@ -321,7 +322,7 @@ describe("DirectoryScanner", () => {
 				return []
 			})
 
-			await scanner.scanDirectory("/test")
+			await scanner.scanDirectory(workspaceRoot)
 
 			// Verify that only non-hidden files were processed
 			expect(processedFiles).toEqual(["test/file1.js", "normal/file4.js"])
@@ -397,7 +398,7 @@ describe("DirectoryScanner", () => {
 				return []
 			})
 
-			const result = await scannerNoEmbeddings.scanDirectory("/test")
+			const result = await scannerNoEmbeddings.scanDirectory(workspaceRoot)
 
 			// Verify all files were processed
 			expect(mockCodeParser.parseFile).toHaveBeenCalledTimes(3)
@@ -449,7 +450,7 @@ describe("DirectoryScanner", () => {
 
 			;(mockCodeParser.parseFile as any).mockResolvedValue(mockBlocks)
 
-			await scanner.scanDirectory("/test")
+			await scanner.scanDirectory(workspaceRoot)
 
 			// Verify that upsertPoints was called with unique IDs for each block
 			expect(mockVectorStore.upsertPoints).toHaveBeenCalledTimes(1)
@@ -505,7 +506,7 @@ describe("DirectoryScanner", () => {
 					1,
 				)
 				const pending = scanner
-					.scanDirectory("/test", vi.fn(), undefined, undefined, controller.signal)
+					.scanDirectory(workspaceRoot, vi.fn(), undefined, undefined, controller.signal)
 					.catch((error) => error)
 				await vi.advanceTimersByTimeAsync(0)
 				expect(mockVectorStore.upsertPoints).toHaveBeenCalledOnce()
@@ -547,7 +548,7 @@ describe("DirectoryScanner", () => {
 			)
 			const controller = new AbortController()
 			const pending = scanner
-				.scanDirectory("/test", undefined, undefined, undefined, controller.signal)
+				.scanDirectory(workspaceRoot, undefined, undefined, undefined, controller.signal)
 				.catch((error) => error)
 			await vi.advanceTimersByTimeAsync(0)
 			expect(mockEmbedder.createEmbeddings).toHaveBeenCalledOnce()
@@ -578,7 +579,7 @@ describe("DirectoryScanner", () => {
 			)
 			vi.useFakeTimers()
 			try {
-				const pending = scanner.scanDirectory("/test")
+				const pending = scanner.scanDirectory(workspaceRoot)
 				await vi.advanceTimersByTimeAsync(30_000)
 				await pending
 				expect(mockCodeParser.parseFile).toHaveBeenCalledOnce()
@@ -596,7 +597,7 @@ describe("DirectoryScanner", () => {
 			const fatal = new ParserFatalError("parser-abort", "test/file.js")
 			mockCodeParser.parseFile.mockRejectedValue(fatal)
 			const onError = vi.fn()
-			await expect(scanner.scanDirectory("/test", onError)).rejects.toBe(fatal)
+			await expect(scanner.scanDirectory(workspaceRoot, onError)).rejects.toBe(fatal)
 			expect(onError).not.toHaveBeenCalled()
 			expect(mockCacheManager.completeFile).not.toHaveBeenCalled()
 		})
@@ -610,7 +611,7 @@ describe("DirectoryScanner", () => {
 			controller.abort()
 
 			await expect(
-				scanner.scanDirectory("/test", undefined, undefined, undefined, controller.signal),
+				scanner.scanDirectory(workspaceRoot, undefined, undefined, undefined, controller.signal),
 			).rejects.toMatchObject({ name: "AbortError" })
 			expect(mockCodeParser.parseFile).not.toHaveBeenCalled()
 		})
@@ -642,7 +643,7 @@ describe("DirectoryScanner", () => {
 
 			// AbortError should propagate up (the orchestrator handles it in its catch block)
 			await expect(
-				scanner.scanDirectory("/test", undefined, undefined, undefined, controller.signal),
+				scanner.scanDirectory(workspaceRoot, undefined, undefined, undefined, controller.signal),
 			).rejects.toThrow("Indexing aborted")
 		})
 
@@ -658,7 +659,7 @@ describe("DirectoryScanner", () => {
 			controller.abort()
 
 			await expect(
-				scanner.scanDirectory("/test", undefined, undefined, undefined, controller.signal),
+				scanner.scanDirectory(workspaceRoot, undefined, undefined, undefined, controller.signal),
 			).rejects.toMatchObject({ name: "AbortError" })
 
 			// Deleted file cleanup should not have run
