@@ -74,7 +74,7 @@ async function startNewTaskIn(target: ClineProvider | undefined, outputChannel: 
 		return
 	}
 
-	await target.removeClineFromStack()
+	await target.removeClineFromStack({ releaseAwaitingParent: true })
 	await target.refreshWorkspace()
 	await target.postMessageToWebview({ type: "action", action: "chatButtonClicked" })
 	// Focus after the view switches.

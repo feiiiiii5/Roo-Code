@@ -4,7 +4,7 @@ import type { Mock } from "vitest"
 import * as vscode from "vscode"
 import { ClineProvider } from "../../core/webview/ClineProvider"
 
-import { getVisibleProviderOrLog } from "../registerCommands"
+import { getVisibleProviderOrLog, registerCommands } from "../registerCommands"
 
 vi.mock("execa", () => ({
 	execa: vi.fn(),
@@ -14,6 +14,9 @@ vi.mock("vscode", () => ({
 	CodeActionKind: {
 		QuickFix: { value: "quickfix" },
 		RefactorRewrite: { value: "refactor.rewrite" },
+	},
+	commands: {
+		registerCommand: vi.fn(() => ({ dispose: vi.fn() })),
 	},
 	window: {
 		createTextEditorDecorationType: vi.fn().mockReturnValue({ dispose: vi.fn() }),
@@ -65,6 +68,36 @@ describe("getVisibleProviderOrLog", () => {
 
 		expect(result).toBeUndefined()
 		expect(mockOutputChannel.appendLine).toHaveBeenCalledWith("Cannot find any visible Roo Code instances.")
+	})
+})
+
+describe("plus-button commands (SH-06)", () => {
+	it.each([
+		["roo-cline.plusButtonClicked", () => ClineProvider.getVisibleInstance as Mock],
+		["roo-cline.sidebarPlusButtonClicked", () => ClineProvider.getInstanceForLocation as Mock],
+		["roo-cline.editorPlusButtonClicked", () => ClineProvider.getInstanceForLocation as Mock],
+	])("%s pops with releaseAwaitingParent: true", async (commandId, getMock) => {
+		vi.clearAllMocks()
+		const registered = new Map<string, (...args: unknown[]) => unknown>()
+		;(vscode.commands.registerCommand as Mock).mockImplementation(
+			(id: string, cb: (...args: unknown[]) => unknown) => {
+				registered.set(id, cb)
+				return { dispose: vi.fn() }
+			},
+		)
+		const target = {
+			removeClineFromStack: vi.fn().mockResolvedValue(undefined),
+			refreshWorkspace: vi.fn().mockResolvedValue(undefined),
+			postMessageToWebview: vi.fn().mockResolvedValue(undefined),
+		} as unknown as ClineProvider
+		getMock().mockReturnValue(target)
+		const context = { subscriptions: [] } as unknown as vscode.ExtensionContext
+		const outputChannel = { appendLine: vi.fn() } as unknown as vscode.OutputChannel
+
+		registerCommands({ context, outputChannel, provider: target })
+		await registered.get(commandId)!()
+
+		expect(target.removeClineFromStack).toHaveBeenCalledExactlyOnceWith({ releaseAwaitingParent: true })
 	})
 })
 

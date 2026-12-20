@@ -280,12 +280,12 @@ describe("AnswerDispatcher controls and queries", () => {
 		expect(provider.cancelTask).toHaveBeenCalledWith({ expectedSession: target.task })
 	})
 
-	it("clears the owning provider's task", async () => {
+	it("clears the owning provider's task without releasing an awaiting parent", async () => {
 		const { dispatcher } = makeDispatcher()
 		const { provider, target } = fakeTarget("api_req_failed")
 
 		expect(await dispatcher.clear(target)).toMatchObject({ ok: true })
-		expect(provider.clearTask).toHaveBeenCalledOnce()
+		expect(provider.clearTask).toHaveBeenCalledExactlyOnceWith()
 	})
 
 	it.each([

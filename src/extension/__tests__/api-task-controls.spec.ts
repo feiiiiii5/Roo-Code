@@ -53,6 +53,8 @@ function makeProvider(task?: ReturnType<typeof makeTask>, history: Record<string
 		postStateToWebview: vi.fn().mockResolvedValue(undefined),
 		cancelTask: vi.fn().mockResolvedValue(undefined),
 		clearTask: vi.fn().mockResolvedValue(undefined),
+		removeClineFromStack: vi.fn().mockResolvedValue(undefined),
+		createTask: vi.fn().mockResolvedValue(makeTask("created")),
 		createTaskWithHistoryItem: vi.fn().mockResolvedValue(undefined),
 		getCurrentTask: vi.fn().mockReturnValue(task),
 		getTaskHistoryItem: (id: string) => history.find((item) => item.id === id),
@@ -90,7 +92,9 @@ describe("API.resumeTask", () => {
 		const api = setup([makeProvider(undefined, [{ id: "saved" }])])
 
 		expect(await api.resumeTask("saved")).toEqual({ taskId: "saved", ok: true, result: { reopened: true } })
-		expect(newTab.createTaskWithHistoryItem).toHaveBeenCalledWith(expect.objectContaining({ id: "saved" }))
+		expect(newTab.createTaskWithHistoryItem).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ id: "saved" }),
+		)
 	})
 
 	it("does not open a second tab while a reopen is in progress", async () => {
@@ -128,9 +132,17 @@ describe("API task controls", () => {
 		expect(await api.cancelTask("tab")).toMatchObject({ ok: true })
 		expect(tab.cancelTask).toHaveBeenCalledWith({ expectedSession: tabTask })
 		expect(await api.clearTask("tab")).toMatchObject({ ok: true })
-		expect(tab.clearTask).toHaveBeenCalledOnce()
+		expect(tab.clearTask).toHaveBeenCalledExactlyOnceWith()
 		expect(sidebar.cancelTask).not.toHaveBeenCalled()
 		expect(sidebar.clearTask).not.toHaveBeenCalled()
+	})
+
+	it("startNewTask pops without releaseAwaitingParent (SH-06)", async () => {
+		const sidebar = makeProvider(makeTask("child"))
+		const api = setup([sidebar])
+
+		expect(await api.startNewTask({ configuration: {}, text: "programmatic" })).toBe("created")
+		expect(sidebar.removeClineFromStack).toHaveBeenCalledExactlyOnceWith()
 	})
 
 	it.each([

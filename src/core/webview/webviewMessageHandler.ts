@@ -717,7 +717,7 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 			// Clear task resets the current session. Delegation flows are
 			// handled via metadata; parent resumption occurs through
 			// reopenParentFromDelegation, not via finishSubTask.
-			await provider.clearTask()
+			await provider.clearTask({ releaseAwaitingParent: true })
 			await provider.postStateToWebview()
 			break
 		case "didShowAnnouncement":

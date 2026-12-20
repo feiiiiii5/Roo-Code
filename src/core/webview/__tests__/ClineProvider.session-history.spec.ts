@@ -17,11 +17,17 @@ vi.mock("vscode", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("vscode")>()
 	return {
 		...actual,
+		ExtensionMode: { Production: 1, Development: 2, Test: 3 },
 		window: {
 			...actual.window,
 			showInformationMessage: vi.fn(),
 			showWarningMessage: vi.fn(),
 			showErrorMessage: vi.fn(),
+			onDidChangeActiveTextEditor: vi.fn(() => ({ dispose: vi.fn() })),
+		},
+		workspace: {
+			...actual.workspace,
+			onDidChangeConfiguration: vi.fn(() => ({ dispose: vi.fn() })),
 		},
 	}
 })
@@ -91,8 +97,8 @@ describe("session history backend", () => {
 			getState: vi.fn().mockResolvedValue({ maxImageFileSize: 5, maxTotalImageSize: 20 }),
 		})
 		opened = []
-		provider.createTaskWithHistoryItem = vi.fn(async (historyItem) => {
-			await provider.removeClineFromStack()
+		provider.createTaskWithHistoryItem = vi.fn(async (historyItem, options) => {
+			historyItem = await (provider as any).popForHistoryOpen(historyItem, options)
 			opened.push(historyItem)
 			const task = makeTask(historyItem)
 			;(provider as any).clineStack.push(task)
@@ -141,10 +147,21 @@ describe("session history backend", () => {
 		await reloaded.flushIndex()
 	})
 
-	it("SH-05: inspecting A preserves the continuation and restores C's saved mode and relationships", async () => {
-		setCurrent("C")
+	it("SH-05: opening A with C current releases only B; Resume from A targets B", async () => {
+		const child = setCurrent("C")!
 		await provider.showTaskWithId("A")
-		expect(store.get("B")!.awaitingChildId).toBe("C")
+		expect(child.abortTask).toHaveBeenCalledOnce()
+		expect(store.get("B")).toMatchObject({ status: "active", awaitingChildId: undefined })
+		expect(store.get("A")).toMatchObject({ status: "delegated", awaitingChildId: "B" })
+		expect(store.get("C")!.status).toBe("active")
+		await provider.resumeSession("A")
+		expect(opened.at(-1)?.id).toBe("B")
+	})
+
+	it("SH-05: after a reload with nothing open, inspecting A writes nothing and Resume restores C", async () => {
+		const original = structuredClone(store.getAll())
+		await provider.showTaskWithId("A")
+		expect(store.getAll()).toEqual(original)
 		await provider.resumeSession("A", "unsent")
 		expect(opened.map((entry) => entry.id)).toEqual(["A", "C"])
 		expect(opened[1]).toMatchObject({ mode: "architect", parentTaskId: "B" })
@@ -153,8 +170,55 @@ describe("session history backend", () => {
 		)
 	})
 
+	it("SH-20: A opened after leaving B is built active and stays active after real saves", async () => {
+		await store.upsert({ ...store.get("A")!, status: "delegated", awaitingChildId: "B" })
+		await store.upsert({ ...store.get("B")!, status: "active", awaitingChildId: undefined })
+		setCurrent("B")
+		await provider.showTaskWithId("A")
+		const parent = provider.getCurrentTask()!
+		expect(opened.at(-1)).toMatchObject({ id: "A", status: "active", awaitingChildId: undefined })
+		expect((parent as any).initialStatus).toBe("active")
+		parent.clineMessages.push({ ts: 2, type: "say", say: "user_feedback", text: "continue in A" })
+		expect(await (parent as any).saveClineMessages()).toBe(true)
+		expect(store.get("A")).toMatchObject({ status: "active", awaitingChildId: undefined })
+		await provider.resumeSession("A")
+		expect(vscode.window.showWarningMessage).not.toHaveBeenCalled()
+		expect(await provider.guardSessionEdit("A")).toBe(true)
+		expect(vscode.window.showInformationMessage).not.toHaveBeenCalled()
+	})
+
+	it("SH-20: real createTaskWithHistoryItem forwards releaseAwaitingParent and builds Task with post-release status", async () => {
+		await store.upsert({ ...store.get("A")!, status: "delegated", awaitingChildId: "B" })
+		await store.upsert({ ...store.get("B")!, status: "active", awaitingChildId: undefined })
+		setCurrent("B")
+		delete (provider as any).createTaskWithHistoryItem
+		provider.getState = vi.fn().mockResolvedValue({
+			apiConfiguration: {},
+			enableCheckpoints: false,
+			checkpointTimeout: 15,
+			experiments: {},
+		})
+		provider.addClineToStack = vi.fn(async (task) => {
+			;(provider as any).clineStack.push(task)
+		})
+		const taskConstructor = vi.spyOn(TaskModule, "Task").mockImplementation(function (options: any) {
+			return makeTask(options.historyItem)
+		})
+
+		await provider.showTaskWithId("A")
+
+		expect(taskConstructor).toHaveBeenCalledWith(
+			expect.objectContaining({
+				initialStatus: "active",
+				historyItem: expect.objectContaining({ id: "A", status: "active", awaitingChildId: undefined }),
+			}),
+		)
+		const openedParent = provider.getCurrentTask()!
+		expect(await (openedParent as any).saveClineMessages()).toBe(true)
+		expect(store.get("A")).toMatchObject({ status: "active", awaitingChildId: undefined })
+	})
+
 	it("SH-14: replying to A on screen and saving A leaves session Resume targeting C", async () => {
-		setCurrent("C")
 		await provider.showTaskWithId("A")
 		const parent = provider.getCurrentTask()!
 		expect(parent.taskId).toBe("A")
@@ -174,8 +238,7 @@ describe("session history backend", () => {
 		expect(opened.at(-1)?.id).toBe("C")
 	})
 
-	it("SH-06: creating a new top-level task preserves the saved nested continuation", async () => {
-		const previous = setCurrent("C")!
+	async function createTopLevelTask() {
 		const created = makeTask(item("new-task", { status: "active" }))
 		created.start = vi.fn()
 		const constructor = vi.spyOn(TaskModule, "Task").mockImplementation(function () {
@@ -190,45 +253,188 @@ describe("session history backend", () => {
 		})
 		expect(await provider.createTask("new work")).toBe(created)
 		expect(constructor).toHaveBeenCalledWith(expect.objectContaining({ task: "new work", parentTask: undefined }))
-		expect(previous.abortTask).toHaveBeenCalledOnce()
 		expect(created.start).toHaveBeenCalledOnce()
 		expect(provider.getCurrentTask()).toBe(created)
-		expect(store.get("A")).toMatchObject({ status: "delegated", awaitingChildId: "B" })
-		expect(store.get("B")).toMatchObject({ status: "delegated", awaitingChildId: "C" })
 		constructor.mockRestore()
+		provider.getState = vi.fn().mockResolvedValue({ maxImageFileSize: 5, maxTotalImageSize: 20 })
+	}
+
+	const leaveOperations: Record<string, () => Promise<void>> = {
+		"chat new task": () => createTopLevelTask(),
+		"webview clear": async () => {
+			await webviewMessageHandler(provider, { type: "clearTask" })
+		},
+		resetState: async () => {
+			Object.assign(provider, {
+				runProfileUnit: vi.fn(),
+				customModesManager: { resetCustomModes: vi.fn() },
+			})
+			vi.mocked(vscode.window.showInformationMessage).mockResolvedValueOnce("common:answers.yes" as any)
+			await provider.resetState()
+		},
+		"Resume of another session": async () => {
+			await store.upsert(item("other", { status: "active" }))
+			await provider.resumeSession("other")
+		},
+	}
+
+	it.each(Object.keys(leaveOperations))("SH-06: %s with C open releases B", async (operation) => {
+		const previous = setCurrent("C")!
+		await leaveOperations[operation]()
+		expect(previous.abortTask).toHaveBeenCalledOnce()
+		expect(store.get("A")).toMatchObject({ status: "delegated", awaitingChildId: "B" })
+		expect(store.get("B")).toMatchObject({ status: "active", awaitingChildId: undefined })
+		await provider.resumeSession("A")
+		expect(opened.at(-1)?.id).toBe("B")
+	})
+
+	it("SH-06: resetState releases B when C is open in another view", async () => {
+		const otherTask = makeTask(store.get("C")!)
+		const otherProvider = Object.assign(Object.create(ClineProvider.prototype), {
+			taskHistoryStore: store,
+			taskHistoryStoreInitialized: true,
+			clineStack: [otherTask],
+			taskEventListeners: new Map(),
+			contextProxy: { globalStorageUri: { fsPath: storagePath } },
+			_disposed: false,
+			runProfileUnit: vi.fn(),
+			log: vi.fn(),
+			postStateToWebview: vi.fn(),
+			postMessageToWebview: vi.fn(),
+		})
+		const activeInstances = (ClineProvider as any).activeInstances as Set<ClineProvider>
+		activeInstances.add(otherProvider)
+		try {
+			Object.assign(provider, {
+				runProfileUnit: vi.fn(),
+				customModesManager: { resetCustomModes: vi.fn() },
+			})
+			vi.mocked(vscode.window.showInformationMessage).mockResolvedValueOnce("common:answers.yes" as any)
+			await provider.resetState()
+		} finally {
+			activeInstances.delete(otherProvider)
+		}
+		expect(otherTask.abortTask).toHaveBeenCalledOnce()
+		expect(store.get("A")).toMatchObject({ status: "delegated", awaitingChildId: "B" })
+		expect(store.get("B")).toMatchObject({ status: "active", awaitingChildId: undefined })
+		await provider.resumeSession("A")
+		expect(opened.at(-1)?.id).toBe("B")
+	})
+
+	it("SH-06: dispose and reload preserve nested continuation", async () => {
+		setCurrent("C")
+		Object.assign(provider, {
+			pendingOperations: new Map(),
+			webviewDisposables: [],
+			disposables: [],
+			removeAllListeners: vi.fn(),
+		})
+		await provider.dispose()
+		await store.flushIndex()
+		const reloaded = new TaskHistoryStore(storagePath)
+		for (const entry of chain) {
+			await reloaded.invalidate(entry.id)
+		}
+		expect(resolveResumeTarget("A", new Map(reloaded.getAll().map((entry) => [entry.id, entry])))).toEqual({
+			taskId: "C",
+		})
+		reloaded.dispose()
+		await reloaded.flushIndex()
+		expect(store.get("B")).toMatchObject({ status: "delegated", awaitingChildId: "C" })
 		await provider.resumeSession("A")
 		expect(opened.at(-1)?.id).toBe("C")
 	})
 
-	it.each(["leave", "clear", "reload", "dispose"])("SH-06: %s preserves nested continuation", async (operation) => {
-		setCurrent("C")
-		if (operation === "clear") {
-			await provider.clearTask()
-		} else if (operation === "dispose") {
-			Object.assign(provider, {
-				pendingOperations: new Map(),
-				webviewDisposables: [],
-				disposables: [],
-				removeAllListeners: vi.fn(),
-			})
-			await provider.dispose()
-		} else {
-			await provider.removeClineFromStack()
-		}
-		if (operation === "reload") {
-			await store.flushIndex()
-			const reloaded = new TaskHistoryStore(storagePath)
-			for (const entry of chain) {
-				await reloaded.invalidate(entry.id)
-			}
-			expect(resolveResumeTarget("A", new Map(reloaded.getAll().map((entry) => [entry.id, entry])))).toEqual({
-				taskId: "C",
-			})
-			reloaded.dispose()
-			await reloaded.flushIndex()
-		}
+	it("SH-06: resolveWebviewView startup cleanup preserves nested continuation", async () => {
+		const child = setCurrent("C")!
+		child.abandoned = true
+		Object.assign(provider, {
+			contextProxy: {
+				globalStorageUri: { fsPath: storagePath },
+				extensionUri: vscode.Uri.file(storagePath),
+				extensionMode: vscode.ExtensionMode.Production,
+			},
+			webviewDisposables: [],
+			disposables: [],
+			getHtmlContent: vi.fn().mockResolvedValue("<html></html>"),
+			setWebviewMessageListener: vi.fn(),
+			updateCodeIndexStatusSubscription: vi.fn(),
+		})
+		const webviewView = {
+			webview: { options: {}, html: "" },
+			onDidDispose: vi.fn(),
+			onDidChangeVisibility: vi.fn(() => ({ dispose: vi.fn() })),
+		} as unknown as vscode.WebviewView
+
+		await provider.resolveWebviewView(webviewView)
+
+		expect(child.abortTask).toHaveBeenCalledOnce()
+		expect(store.get("B")).toMatchObject({ status: "delegated", awaitingChildId: "C" })
 		await provider.resumeSession("A")
 		expect(opened.at(-1)?.id).toBe("C")
+	})
+
+	it("SH-06: delegateParentAndOpenChild from C preserves B awaiting C", async () => {
+		const child = setCurrent("C")!
+		child.flushPendingToolResultsToHistory = vi.fn().mockResolvedValue(true)
+		const grandchild = makeTask(item("D", { parentTaskId: "C", status: "active" }))
+		grandchild.start = vi.fn()
+		Object.assign(provider, {
+			handleModeSwitch: vi.fn().mockResolvedValue(undefined),
+			createTask: vi.fn().mockResolvedValue(grandchild),
+			emit: vi.fn(),
+		})
+
+		await provider.delegateParentAndOpenChild({
+			parentTaskId: "C",
+			message: "subtask work",
+			initialTodos: [],
+			mode: "code",
+		})
+
+		expect(child.abortTask).toHaveBeenCalledOnce()
+		expect(store.get("B")).toMatchObject({ status: "delegated", awaitingChildId: "C" })
+		expect(store.get("C")).toMatchObject({ status: "delegated", awaitingChildId: "D" })
+	})
+
+	const inspectedBOperations: Record<string, () => Promise<void>> = {
+		"history-row Resume from A": () => provider.resumeSession("A"),
+		"edit redirect in B": async () => {
+			expect(await provider.guardSessionEdit("B")).toBe(false)
+		},
+		"subtask link from B": () => provider.showTaskWithId("C"),
+		"opening A": () => provider.showTaskWithId("A"),
+		"new task": () => createTopLevelTask(),
+		"webview clear": () => webviewMessageHandler(provider, { type: "clearTask" }),
+		"reply in B then opening A": async () => {
+			const parent = provider.getCurrentTask()!
+			await webviewMessageHandler(provider, {
+				type: "askResponse",
+				askResponse: "messageResponse",
+				text: "reply to B",
+				images: [],
+			})
+			parent.clineMessages.push({ ts: 2, type: "say", say: "user_feedback", text: "reply to B" })
+			expect(await (parent as any).saveClineMessages()).toBe(true)
+			await provider.showTaskWithId("A")
+		},
+	}
+
+	it.each(Object.keys(inspectedBOperations))("SH-21: %s from inspected delegated B writes nothing", async (name) => {
+		const inspected = setCurrent("B")!
+		await inspectedBOperations[name]()
+		expect(inspected.abortTask).toHaveBeenCalledOnce()
+		expect(store.get("A")).toMatchObject({ status: "delegated", awaitingChildId: "B" })
+		expect(store.get("B")).toMatchObject({ status: "delegated", awaitingChildId: "C" })
+		await provider.resumeSession("A")
+		expect(opened.at(-1)?.id).toBe("C")
+	})
+
+	it("SH-21: C current at its resume_task prompt is an active child; opening A releases B", async () => {
+		const child = setCurrent("C")!
+		child.resumableAsk = { ts: 2, type: "ask", ask: "resume_task" }
+		await provider.showTaskWithId("A")
+		expect(store.get("B")).toMatchObject({ status: "active", awaitingChildId: undefined })
 	})
 
 	it.each(["C", "B", undefined])(
