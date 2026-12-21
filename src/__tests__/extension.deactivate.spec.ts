@@ -164,6 +164,12 @@ vi.mock("../api/providers/fetchers/modelCache", () => ({
 }))
 
 describe("extension.ts deactivate()", () => {
+	beforeEach(() => {
+		mockDisposeAll.mockReset()
+		mockMcpCleanup.mockReset()
+		mockTerminalCleanup.mockReset()
+	})
+
 	it("starts TaskHistoryStore.disposeAll() first, overlaps other teardown, and awaits it before resolving", async () => {
 		const callOrder: string[] = []
 		let resolveDisposeAll!: () => void
@@ -208,6 +214,120 @@ describe("extension.ts deactivate()", () => {
 		resolveDisposeAll()
 		await deactivatePromise
 		expect(deactivated).toBe(true)
+		expect(callOrder).toEqual(["disposeAll:start", "mcpCleanup", "terminalCleanup", "disposeAll:resolve"])
+	})
+
+	it("still awaits task-history disposal before rejecting when MCP cleanup rejects", async () => {
+		const callOrder: string[] = []
+		let resolveDisposeAll!: () => void
+		const mcpError = new Error("MCP cleanup failed")
+		mockDisposeAll.mockImplementation(() => {
+			callOrder.push("disposeAll:start")
+			return new Promise<void>((resolve) => {
+				resolveDisposeAll = () => {
+					callOrder.push("disposeAll:resolve")
+					resolve()
+				}
+			})
+		})
+		mockMcpCleanup.mockImplementation(async () => {
+			callOrder.push("mcpCleanup")
+			throw mcpError
+		})
+		mockTerminalCleanup.mockImplementation(() => {
+			callOrder.push("terminalCleanup")
+		})
+
+		const mockContext = {
+			extensionPath: "/test/path",
+			globalState: {
+				get: vi.fn().mockReturnValue(undefined),
+				update: vi.fn(),
+			},
+			subscriptions: [],
+		} as unknown as vscode.ExtensionContext
+
+		const { activate, deactivate } = await import("../extension")
+		await activate(mockContext)
+
+		let outcome: unknown
+		let settled = false
+		const deactivatePromise = deactivate().then(
+			(value) => {
+				settled = true
+				outcome = value
+			},
+			(error) => {
+				settled = true
+				outcome = error
+			},
+		)
+
+		await new Promise((resolve) => setImmediate(resolve))
+		expect(callOrder).toEqual(["disposeAll:start", "mcpCleanup"])
+		expect(settled).toBe(false)
+
+		resolveDisposeAll()
+		await deactivatePromise
+		expect(settled).toBe(true)
+		expect(outcome).toBe(mcpError)
+		expect(callOrder).toEqual(["disposeAll:start", "mcpCleanup", "disposeAll:resolve"])
+	})
+
+	it("still awaits task-history disposal before rejecting when terminal cleanup throws", async () => {
+		const callOrder: string[] = []
+		let resolveDisposeAll!: () => void
+		const terminalError = new Error("Terminal cleanup failed")
+		mockDisposeAll.mockImplementation(() => {
+			callOrder.push("disposeAll:start")
+			return new Promise<void>((resolve) => {
+				resolveDisposeAll = () => {
+					callOrder.push("disposeAll:resolve")
+					resolve()
+				}
+			})
+		})
+		mockMcpCleanup.mockImplementation(async () => {
+			callOrder.push("mcpCleanup")
+		})
+		mockTerminalCleanup.mockImplementation(() => {
+			callOrder.push("terminalCleanup")
+			throw terminalError
+		})
+
+		const mockContext = {
+			extensionPath: "/test/path",
+			globalState: {
+				get: vi.fn().mockReturnValue(undefined),
+				update: vi.fn(),
+			},
+			subscriptions: [],
+		} as unknown as vscode.ExtensionContext
+
+		const { activate, deactivate } = await import("../extension")
+		await activate(mockContext)
+
+		let outcome: unknown
+		let settled = false
+		const deactivatePromise = deactivate().then(
+			(value) => {
+				settled = true
+				outcome = value
+			},
+			(error) => {
+				settled = true
+				outcome = error
+			},
+		)
+
+		await new Promise((resolve) => setImmediate(resolve))
+		expect(callOrder).toEqual(["disposeAll:start", "mcpCleanup", "terminalCleanup"])
+		expect(settled).toBe(false)
+
+		resolveDisposeAll()
+		await deactivatePromise
+		expect(settled).toBe(true)
+		expect(outcome).toBe(terminalError)
 		expect(callOrder).toEqual(["disposeAll:start", "mcpCleanup", "terminalCleanup", "disposeAll:resolve"])
 	})
 })

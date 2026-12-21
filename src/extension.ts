@@ -310,7 +310,10 @@ export async function deactivate() {
 
 	// Started first so the final index flush overlaps the rest of teardown.
 	const historyStoresDisposed = TaskHistoryStore.disposeAll()
-	await McpServerManager.cleanup(extensionContext)
-	TerminalRegistry.cleanup()
-	await historyStoresDisposed
+	try {
+		await McpServerManager.cleanup(extensionContext)
+		TerminalRegistry.cleanup()
+	} finally {
+		await historyStoresDisposed
+	}
 }
