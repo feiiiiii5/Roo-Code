@@ -2595,6 +2595,42 @@ describe("VsCodeLmHandler", () => {
 			}
 		})
 
+		it("returns a tokenizer count below chars/3 unchanged when there are no tool results", async () => {
+			handler["currentRequestCancellation"] = null
+			mockLanguageModelChat.countTokens.mockResolvedValueOnce(1)
+
+			await expect(handler.countTokens([{ type: "text", text: "x".repeat(300) }])).resolves.toBe(1)
+		})
+
+		it("returns the tool-result length floor when no client is available", async () => {
+			handler["client"] = null
+			handler["currentRequestCancellation"] = null
+
+			const content: Anthropic.Messages.ContentBlockParam[] = [
+				{ type: "tool_result", tool_use_id: "t1", content: "x".repeat(30) },
+			]
+			await expect(handler.countTokens(content)).resolves.toBe(10)
+		})
+
+		it("warns once per batch when every message count times out", async () => {
+			vi.useFakeTimers()
+			const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
+			mockLanguageModelChat.countTokens.mockImplementation(() => new Promise(() => {}))
+			try {
+				// String inputs take the same timeout path without needing a constructible message mock.
+				const counting = handler["calculateTotalInputTokens"](["one", "two", "three"] as any)
+				await vi.advanceTimersByTimeAsync(5_000)
+				await counting
+				const timeoutWarnings = warn.mock.calls.filter(
+					(call) => call[0] === "Roo Code <Language Model API>: Token count timed out",
+				)
+				expect(timeoutWarnings).toHaveLength(1)
+			} finally {
+				warn.mockRestore()
+				vi.useRealTimers()
+			}
+		})
+
 		it("should return 0 when no client is available", async () => {
 			handler["client"] = null
 			handler["currentRequestCancellation"] = null

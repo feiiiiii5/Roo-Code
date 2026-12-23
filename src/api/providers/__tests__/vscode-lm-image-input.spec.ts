@@ -62,9 +62,17 @@ vi.mock("vscode", () => {
 		workspace: { onDidChangeConfiguration: vi.fn(() => ({ dispose: vi.fn() })) },
 		lm: { selectChatModels: vi.fn().mockResolvedValue([]) },
 		CancellationTokenSource: class {
-			token = { isCancellationRequested: false }
+			listeners: Array<() => void> = []
+			token = {
+				isCancellationRequested: false,
+				onCancellationRequested: (listener: () => void) => {
+					this.listeners.push(listener)
+					return { dispose: () => (this.listeners = this.listeners.filter((item) => item !== listener)) }
+				},
+			}
 			cancel() {
 				this.token.isCancellationRequested = true
+				this.listeners.forEach((listener) => listener())
 			}
 			dispose() {}
 		},
@@ -316,11 +324,14 @@ describe("VS Code LM provider image-input contract", () => {
 	it("II-09 rejects cancellation even when the counter resolves a valid number", async () => {
 		const client = makeClient()
 		const handler = await makeHandler(client)
+		let countToken: { isCancellationRequested: boolean } | undefined
 		client.countTokens.mockImplementation(async (_input: unknown, token?: { isCancellationRequested: boolean }) => {
-			if (token) token.isCancellationRequested = true
+			handler["currentRequestCancellation"]?.cancel()
+			countToken = token
 			return 0
 		})
 		await expectMeasurementFailure(handler, client)
+		expect(countToken?.isCancellationRequested).toBe(true)
 	})
 
 	it("II-09 refuses strict admission when getClient returns a model without retaining it", async () => {

@@ -651,9 +651,10 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 			}
 		}
 
-		const textLengthEstimate = Math.ceil(textContent.length / VSCODE_LM_BUDGET_CHARS_PER_TOKEN)
-		const fallback = Math.max(lengthEstimate, textLengthEstimate)
-		return this.client ? Math.max(await this.internalCountTokens(textContent, fallback), fallback) : 0
+		if (!this.client) return lengthEstimate
+		// The chars/3 estimate is only a timeout/failure value; a real count may be lower.
+		const fallback = Math.max(lengthEstimate, Math.ceil(textContent.length / VSCODE_LM_BUDGET_CHARS_PER_TOKEN))
+		return Math.max(await this.internalCountTokens(textContent, fallback), lengthEstimate)
 	}
 
 	/**
@@ -664,18 +665,20 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 		count: (signal: vscode.CancellationToken) => Promise<T> | Thenable<T>,
 		fallback: T,
 		description: string,
+		timeoutLog?: { warned: boolean },
+		linkedToken?: vscode.CancellationToken,
 	): Promise<T> {
 		const timeoutCancellation = new vscode.CancellationTokenSource()
+		const linkedListener = linkedToken?.onCancellationRequested(() => timeoutCancellation.cancel())
 		let timer: ReturnType<typeof setTimeout> | undefined
 		try {
-			const counted = Promise.resolve(count(timeoutCancellation.token)).then((value) =>
-				timeoutCancellation.token.isCancellationRequested ? fallback : value,
-			)
 			return await Promise.race([
-				counted,
+				Promise.resolve(count(timeoutCancellation.token)),
 				new Promise<T>((resolve) => {
 					timer = setTimeout(() => {
-						console.warn(`Roo Code <Language Model API>: ${description} timed out`)
+						// One warning per batch: a stalled tokenizer times out every message at once.
+						if (!timeoutLog?.warned) console.warn(`Roo Code <Language Model API>: ${description} timed out`)
+						if (timeoutLog) timeoutLog.warned = true
 						timeoutCancellation.cancel()
 						resolve(fallback)
 					}, TOKEN_COUNT_TIMEOUT_MS)
@@ -683,6 +686,7 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 			])
 		} finally {
 			clearTimeout(timer)
+			linkedListener?.dispose()
 			timeoutCancellation.dispose()
 		}
 	}
@@ -698,6 +702,7 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 	private async internalCountTokens(
 		text: string | vscode.LanguageModelChatMessage,
 		fallback?: number,
+		timeoutLog?: { warned: boolean },
 	): Promise<number> {
 		// Check for required dependencies
 		if (!this.client) {
@@ -721,12 +726,14 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 					(token) => this.client!.countTokens(text, token),
 					timeoutFallback,
 					"Token count",
+					timeoutLog,
 				)
 			} else if (this.getModel().info.supportsImages === true) {
 				tokenCount = await this.withTokenCountTimeout(
 					(token) => this.client!.countTokens(text, token),
 					timeoutFallback,
 					"Token count",
+					timeoutLog,
 				)
 			} else if (text instanceof vscode.LanguageModelChatMessage) {
 				// For chat messages, ensure we have content
@@ -739,6 +746,7 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 					(token) => this.client!.countTokens(countMessage, token),
 					timeoutFallback,
 					"Token count",
+					timeoutLog,
 				)
 			} else {
 				console.warn("Roo Code <Language Model API>: Invalid input type for token counting")
@@ -760,7 +768,7 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 		} catch (error) {
 			// Handle specific error types
 			if (error instanceof vscode.CancellationError) {
-				console.debug("Roo Code <Language Model API>: Token counting cancelled by user")
+				console.debug("Roo Code <Language Model API>: Token counting cancelled")
 				return timeoutFallback
 			}
 
@@ -776,14 +784,22 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 		}
 	}
 
-	private async countTokensStrict(message: vscode.LanguageModelChatMessage): Promise<number> {
+	private async countTokensStrict(
+		message: vscode.LanguageModelChatMessage,
+		timeoutLog?: { warned: boolean },
+	): Promise<number> {
+		const requestToken = this.currentRequestCancellation?.token
 		try {
 			if (!this.client) throw new Error("Measurement unavailable")
+			if (requestToken?.isCancellationRequested) throw new Error("Request cancelled")
 			const tokenCount = await this.withTokenCountTimeout(
 				(token) => this.client!.countTokens(message, token),
 				Number.NaN,
 				"Request size measurement",
+				timeoutLog,
+				requestToken,
 			)
+			if (requestToken?.isCancellationRequested) throw new Error("Request cancelled")
 			if (!Number.isFinite(tokenCount) || tokenCount < 0) {
 				throw new Error("Invalid measurement")
 			}
@@ -798,9 +814,12 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 		vsCodeLmMessages: vscode.LanguageModelChatMessage[],
 		strict = false,
 	): Promise<number> {
+		const timeoutLog = { warned: false }
 		const messageTokens: number[] = await Promise.all(
 			vsCodeLmMessages.map((message) =>
-				strict ? this.countTokensStrict(message) : this.internalCountTokens(message),
+				strict
+					? this.countTokensStrict(message, timeoutLog)
+					: this.internalCountTokens(message, undefined, timeoutLog),
 			),
 		)
 
